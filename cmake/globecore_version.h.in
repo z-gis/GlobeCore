@@ -1,0 +1,16 @@
+// globecore_version.h —— 构建期生成，请勿手工编辑、勿入版本库（生成规则见 cmake/GlobeCoreVersion.cmake）。
+// 单一真源：仓库根 VERSION 文件 + git 提交状态。C++ 侧经 core/Version.h 暴露为函数供三宿主读取。
+#pragma once
+
+/// 库版本号（与 Maven 坐标 / AAR 文件名同源，直接取自仓库根 VERSION）
+#define GLOBECORE_VERSION "@GLOBECORE_VERSION@"
+
+/// 构建时的 git 短提交号；无 git（源码包/浅克隆失败）时为 "unknown"
+#define GLOBECORE_GIT_SHA "@GLOBECORE_GIT_SHA@"
+
+/// 相关源码是否有未提交改动（1=有）：范围为引擎源 + 本宿主桥接目录，
+/// 用于判别「装机产物是否就是当前这份改动过的源码」
+#define GLOBECORE_GIT_DIRTY @GLOBECORE_GIT_DIRTY@
+
+/// 完整构建 ID：`<版本>+g<提交>[-dirty]`，无 git 时 `<版本>+nogit`
+#define GLOBECORE_BUILD_ID "@GLOBECORE_BUILD_ID@"

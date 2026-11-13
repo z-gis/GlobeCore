@@ -3,9 +3,10 @@ plugins {
     id("maven-publish")
 }
 
-// globecore 库版本与 Maven 坐标：与 GitHub Release tag 保持一致
+// globecore 库版本与 Maven 坐标：单一真源为仓库根 VERSION 文件（native 侧构建 ID 同源，
+// 见 cmake/GlobeCoreVersion.cmake）；与 GitHub Release tag 保持一致，发版只改那一行。
 group = "com.zys"
-version = "0.1.4.0"
+version = rootProject.file("VERSION").readText().trim()
 
 android {
     namespace = "com.zys.globecore"

@@ -65,6 +65,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         jni/GlobeEngineJni.cpp
         # 顶层渲染引擎（合并参考实现中视图窗口与渲染引擎两层职责）
         core/GlobeEngine.cpp
+        # 库版本/构建 ID（值由 cmake/GlobeCoreVersion.cmake 构建期生成的 globecore_version.h 注入）
+        core/Version.cpp
         # 相机/导航器（对应 参考实现的 Navigator）
         navigator/Navigator.cpp
         # 投影与瓦片网格数学（对应 参考实现 globe 投影层）
@@ -127,6 +129,11 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         bridge/vector_io.cpp
         # GeoPackage 工程数据读写（0.4.0.0：工程模块空间数据存储/导出）
         bridge/geopackage_io.cpp)
+
+# 库版本 / 构建 ID 注入（真源：仓根 VERSION + git 提交；用法与取舍见该模块头注释）
+get_filename_component(_gc_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+include("${_gc_repo_root}/cmake/GlobeCoreVersion.cmake")
+globecore_version_setup(TARGET ${CMAKE_PROJECT_NAME} ENGINE_SRC_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
 find_library(log-lib log)
 

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/GlobeEngine.h"
+#include "core/Version.h"
 #include "util/Log.h"
 
 using globecore::GlobeEngine;
@@ -190,6 +191,17 @@ struct RenderCallbackHolder {
 } // namespace
 
 extern "C" {
+
+// ── 库版本 / 构建 ID（挂 NativeVersion 门面，无句柄参数：全局常量，与引擎实例无关）────
+JNIEXPORT jstring JNICALL
+Java_com_zys_globecore_NativeVersion_engineVersion(JNIEnv *env, jobject /*thiz*/) {
+    return env->NewStringUTF(globecore::engineVersion());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_zys_globecore_NativeVersion_engineBuildId(JNIEnv *env, jobject /*thiz*/) {
+    return env->NewStringUTF(globecore::engineBuildId());
+}
 
 JNIEXPORT jlong JNICALL
 Java_com_zys_globecore_NativeLib_nativeCreate(JNIEnv * /*env*/, jobject /*thiz*/) {

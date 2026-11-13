@@ -2,6 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.5]
+
+对应调查宝（MobileMap-harmonyos / MobileMap-android）0.4.2.0。
+
+### Added
+- `NativeVersion`：ArkTS 门面 + NAPI 导出 `engineVersion()` / `engineBuildId()`，宿主「关于」页可直接读引擎版本与构建 ID；版本单一真源为仓库根 `VERSION`，构建期派生，不再手写构建标识。
+- 长按事件透传：`XComponentBridge::handleLongPress` 落地并经 `MapGestures` 回调给 ArkTS（回传坐标为 surface px，宿主按 `px ÷ densityPixels` 换算 vp）。
+
+### Changed
+- GeoPackage 引擎源（`bridge/geopackage_core.cpp`）：测量/样地按几何类型分表；`photos` 与测量表新增 `remark` 列；建表 `SPATIAL_INDEX=YES` 并对存量库开库自愈补建 rtree。
+- **修复**：零面积图层级四至退回 `NULL`（增量写 `finishTable` 与整文件导出 `writeGeoPackage` 两处，`<1e-9` 度容差判退化）——单个点要素的零面积四至会让 ArcMap 10.8 GUI 首屏属性表空白。
+- `index.d.ts` 补长按与 `NativeVersion` 类型声明；`oh-package.json5` 版本 0.1.4 → 0.1.5。
+
 ## [0.1.4]
 
 ### Added

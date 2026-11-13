@@ -99,6 +99,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         # ── 引擎源：与 Android CMakeLists 同一清单，仅去掉 jni/ 桥接 ──
         # 顶层渲染引擎 + 相机/导航器
         ${GLOBECORE_ENGINE_ROOT}/core/GlobeEngine.cpp
+        # 库版本/构建 ID（值由仓根 cmake/GlobeCoreVersion.cmake 构建期生成，三宿主同源）
+        ${GLOBECORE_ENGINE_ROOT}/core/Version.cpp
         ${GLOBECORE_ENGINE_ROOT}/navigator/Navigator.cpp
         # 投影与瓦片网格数学 + 3D 球体地基
         ${GLOBECORE_ENGINE_ROOT}/globe/MercatorProjection.cpp
@@ -155,6 +157,16 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
 
 # XComponent 桩生成器感知：本目标直接产出全量引擎库，无需 "世界窗口" 桩 .so
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE GLOBECORE_LIBRARY_FULL)
+
+# 库版本 / 构建 ID 注入（真源：仓根 VERSION + git 提交；与 Android/桌面共用同一模块，见其头注释）
+if(NOT DEFINED GLOBECORE_REPO_ROOT)
+    get_filename_component(GLOBECORE_REPO_ROOT "${GLOBECORE_ENGINE_ROOT}/../../../.." ABSOLUTE)
+endif()
+include("${GLOBECORE_REPO_ROOT}/cmake/GlobeCoreVersion.cmake")
+globecore_version_setup(TARGET ${CMAKE_PROJECT_NAME} ENGINE_SRC_ROOT "${GLOBECORE_ENGINE_ROOT}"
+        # dirty 范围含鸿蒙桥接：NAPI/EGL/XComponent 与 ArkTS 门面都只进 HAR，不改引擎源也要能被认出
+        DIRTY_ROOTS "${GLOBECORE_ENGINE_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ets")
 
 find_library(ace-napi-lib libace_napi.z.so)
 find_library(ace-ndk-lib libace_ndk.z.so)

@@ -7,6 +7,10 @@
 // 内部门面（NativeLib.ets）统一做类型归一（Float64Array ↔ number[]），宿主不直接依赖本文件。
 
 interface GlobeCore {
+  // ── 库版本 / 构建 ID（无句柄：全局常量，见 engine core/Version.cpp）──
+  nativeEngineVersion(): string;
+  nativeEngineBuildId(): string;
+
   // ── 生命周期 / GL 宿主 ──
   nativeCreate(): number;
   nativeDestroy(handle: number): void;

@@ -65,6 +65,25 @@ inline std::vector<std::string> NapiGetStringArray(napi_env env, napi_value v) {
     return out;
 }
 
+/// TypedArray 可用元素数收敛：以 backing ArrayBuffer 的实际字节数为上界。
+/// napi_get_typedarray_info 给出的 length 在真机/模拟器上实测为「字节数」而非「元素数」
+/// （156×156 图标 → Int32Array 24336 元素，length 返回 97344），按它直接 assign 会越界读
+/// 4 倍并 SIGSEGV（鸿蒙图标不显示的真因，见 doc §2.9）。这里按元素宽度取 min 兜底，
+/// 语义与标准一致（标准下 min 不改变结果），异常时退回可信上界。
+inline size_t NapiClampLength(napi_env env, napi_value buf, size_t offset, size_t length,
+                              size_t elemBytes) {
+    if (length == 0 || elemBytes == 0) return 0;
+    void *bufData = nullptr;
+    size_t bufBytes = 0;
+    if (env == nullptr || buf == nullptr ||
+        napi_get_arraybuffer_info(env, buf, &bufData, &bufBytes) != napi_ok) {
+        return 0;
+    }
+    if (offset >= bufBytes || elemBytes > bufBytes - offset) return 0;
+    const size_t avail = (bufBytes - offset) / elemBytes;
+    return length > avail ? avail : length;
+}
+
 /// TypedArray 读取：Float64Array → vector<double>；Int32Array → 经 double 提升。
 /// 传入 kind 期望的 napi_typedarray_type；不匹配/nullptr/长度为 0 返回空（对齐 null 数组语义）。
 inline std::vector<double> NapiGetFloat64Array(napi_env env, napi_value v) {
@@ -76,13 +95,15 @@ inline std::vector<double> NapiGetFloat64Array(napi_env env, napi_value v) {
     napi_value buf = nullptr;
     size_t offset = 0;
     if (napi_get_typedarray_info(env, v, &type, &length, &data, &buf, &offset) != napi_ok) return out;
-    if (type == napi_float64_array && data != nullptr && length > 0) {
+    if (type == napi_float64_array && data != nullptr) {
+        const size_t n = NapiClampLength(env, buf, offset, length, sizeof(double));
         const double *p = static_cast<const double *>(data);
-        out.assign(p, p + length);
-    } else if (type == napi_int32_array && data != nullptr && length > 0) {
+        out.assign(p, p + n);
+    } else if (type == napi_int32_array && data != nullptr) {
+        const size_t n = NapiClampLength(env, buf, offset, length, sizeof(int32_t));
         const int32_t *p = static_cast<const int32_t *>(data);
-        out.reserve(length);
-        for (size_t i = 0; i < length; ++i) out.push_back(static_cast<double>(p[i]));
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) out.push_back(static_cast<double>(p[i]));
     }
     return out;
 }
@@ -97,9 +118,10 @@ inline std::vector<int32_t> NapiGetInt32Array(napi_env env, napi_value v) {
     napi_value buf = nullptr;
     size_t offset = 0;
     if (napi_get_typedarray_info(env, v, &type, &length, &data, &buf, &offset) != napi_ok) return out;
-    if (type == napi_int32_array && data != nullptr && length > 0) {
+    if (type == napi_int32_array && data != nullptr) {
+        const size_t n = NapiClampLength(env, buf, offset, length, sizeof(int32_t));
         const int32_t *p = static_cast<const int32_t *>(data);
-        out.assign(p, p + length);
+        out.assign(p, p + n);
     }
     return out;
 }

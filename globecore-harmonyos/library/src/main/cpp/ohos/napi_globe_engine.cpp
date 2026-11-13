@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "core/GlobeEngine.h"
+#include "core/Version.h"
 #include "geom/Camera.h"
 #include "layer/VectorLayer.h"
 #include "net/HttpClient.h"
@@ -239,6 +240,16 @@ inline std::unordered_map<long long, globecore::FeatureStyleOverride> parseFeatu
             out[strtoll(tk[0].c_str(), nullptr, 10)] = ov;
     }
     return out;
+}
+
+// ── 库版本 / 构建 ID（无句柄：全局常量，对应 Android jni 的 NativeVersion_*）──
+
+napi_value NativeEngineVersion(napi_env env, napi_callback_info /*info*/) {
+    return gcohos::NapiMakeString(env, globecore::engineVersion());
+}
+
+napi_value NativeEngineBuildId(napi_env env, napi_callback_info /*info*/) {
+    return gcohos::NapiMakeString(env, globecore::engineBuildId());
 }
 
 // ── 生命周期 ──
@@ -1019,6 +1030,8 @@ namespace gcohos {
 /// 由 napi_init.cpp 统一注册：挂全部 GlobeEngine 导出到 exports（模块名 libglobecore）
 napi_value RegisterGlobeEngine(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
+        {"nativeEngineVersion", nullptr, NativeEngineVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"nativeEngineBuildId", nullptr, NativeEngineBuildId, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeCreate", nullptr, NativeCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeDestroy", nullptr, NativeDestroy, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeAttach", nullptr, NativeAttach, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -12,7 +12,7 @@
 门面层（`NativeMapView` 等）只做接口转发，相机、瓦片网格、取瓦片与缓存、矢量读取/三角剖分、
 OpenGL ES 2.0 绘制全部在 native 完成，并内联编译了 GDAL/OGR、PROJ、libcurl 全套第三方静态库能力。
 
-当前版本 **0.1.4.0**：GeoPackage 工程读写（`geopackage_io`，七表结构 + JSON 桥接 + 原子写 + SetFID 记录 id 持久化）、着色器精度修复（顶点阶段归一化法向/视线方向，修复真机 3D 光照无过渡问题）、瓦片缓存 MBTiles 单文件后端（含 `added_at` 入库时间列）。tag 后追加（未重新打版）：鸿蒙 HAR 构建补齐引擎源清单（修复 so 链接缺符号）、photos 表新增 `photo_data` BLOB（主照片随工程文件入库）、鸿蒙侧 GeoPackage NAPI 桥（`NativeGpkg`/`NativeTiles`）与共享引擎源 `geopackage_core`。
+当前版本 **0.1.5.0**：版本号单一真源（仓库根 `VERSION` + 构建期派生构建 ID + 三宿主 `NativeVersion` 读取）、GeoPackage 工程库改造（测量/样地按几何类型分表、`photos` 与测量表加 `remark`、建表 `SPATIAL_INDEX=YES` 并自愈补建 rtree、零面积图层级四至退回 `NULL` 修 ArcMap 10.8 属性表首屏空白）、3D 定位标识改纯色无光照通路、鸿蒙触摸桥长按事件透传。上一版 0.1.4.0：GeoPackage 工程读写（`geopackage_io`，七表结构 + JSON 桥接 + 原子写 + SetFID 记录 id 持久化）、着色器精度修复（顶点阶段归一化法向/视线方向，修复真机 3D 光照无过渡问题）、瓦片缓存 MBTiles 单文件后端（含 `added_at` 入库时间列）；tag 后追加（未重新打版）：鸿蒙 HAR 构建补齐引擎源清单（修复 so 链接缺符号）、photos 表新增 `photo_data` BLOB（主照片随工程文件入库）、鸿蒙侧 GeoPackage NAPI 桥（`NativeGpkg`/`NativeTiles`）与共享引擎源 `geopackage_core`。
 
 ## 它是干什么的
 
@@ -112,7 +112,7 @@ libminizip.a  libexpat.a  libz.a  libcurl.a
 ### 路径 A：用 build-scripts 一键自行编译（推荐）
 
 > **注意**：预编译产物包（`globecore-prebuilt-libs-*.zip`）已停止随版本发布，请使用路径 B 自行编译。
-> 历史版本 v0.1.0.0 曾提供预编译包，但当前版本 0.1.4.0 的三方库可能有更新，建议重新编译以确保兼容性。
+> 历史版本 v0.1.0.0 曾提供预编译包，但当前版本 0.1.5.0 的三方库可能有更新，建议重新编译以确保兼容性。
 
 脚本位于 **`build-scripts/`**，在 **WSL2 / Linux** 下运行（Windows 直接跑不通）。一次执行即
 **同时产出 x86_64 与 arm64-v8a 两套共 28 个 `.a`**，并自动刷新 `include/` 三方头与
@@ -203,7 +203,7 @@ android {
     }
 }
 dependencies {
-    implementation("com.zys:globecore:0.1.4.0")   // 自动下载；传递依赖（androidx core-ktx）随之带入
+    implementation("com.zys:globecore:0.1.5.0")   // 自动下载；传递依赖（androidx core-ktx）随之带入
 }
 ```
 
@@ -283,6 +283,7 @@ NativeSrs.convert(116.4, 39.9, "EPSG:4326", "EPSG:3857")  // 非 null 即成功
 | `NativeSrs` | PROJ 初始化（`initProjData`）与任意坐标系互转（`convert`）、PROJ 版本 |
 | `NativeLayerInfo` | 矢量/栅格文件元信息：四至、坐标系、字段名（建图层前探测用） |
 | `NativeVector` | 矢量读写与 SQL 查询桥接（GDAL/OGR 能力入口） |
+| `NativeVersion` | 引擎版本号 `engineVersion()` 与构建 ID `engineBuildId()`（关于页/日志用，见「版本号与构建 ID」） |
 | `Camera` / `Position` / `VectorExtent` / `VectorStyle` / `FeatureGeometry` | 值对象 |
 | `MapGestures` | 手势识别（已内联进 `NativeMapView`，自定义视图时复用） |
 
@@ -389,13 +390,14 @@ HarmonyOS NEXT（API 12 / 5.0.0，纯血鸿蒙，无 AOSP 兼容层）下引擎�
 
 ### 集成三步曲（对齐 Android 侧口径）
 
-**第一步：引入 HAR** —— 包名 **`@zys/globecore`**。ohpm 仓已发布（当前 0.1.4），宿主 `oh-package.json5` 直接按版本引用：
+**第一步：引入 HAR** —— 包名 **`@zys/globecore`**。ohpm 仓当前发布到 0.1.4（0.1.5 尚未发布，发版是手工动作），本地开发期宿主 `oh-package.json5` 按产物 `file:` 引用：
 
 ```json5
-// oh-package.json5
+// oh-package.json5（本地开发口径，调查宝两端即此写法）
 {
   "dependencies": {
-    "@zys/globecore": "0.1.4"
+    "@zys/globecore": "file:../../GlobeCore/globecore-harmonyos/library/build/default/outputs/default/@zys-globecore-0.1.5.har"
+    //"@zys/globecore": "0.1.5"   // ohpm 发布后改回按版本引用
   }
 }
 ```
@@ -507,7 +509,40 @@ cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build b
 
 ## 版本说明
 
-- **0.1.4.0（当前发布）**：三项合入——
+### 版本号与构建 ID（单一真源）
+
+- **版本唯一真源**：仓库根 `VERSION` 文件（当前 `0.1.5.0`，单行）。发版只改这一行——
+  Maven 坐标与 AAR 文件名（`globecore/build.gradle.kts` 读取它）、native 侧版本与构建 ID 全部同源。
+  鸿蒙 `oh-package.json5` 由 hvigor 静态读取、无法引用文件，故沿用三段 semver（`0.1.5`）；
+  CMake 配置期对账两者前三段，不一致直接告警。
+- **构建 ID**：`<版本>+g<git 短提交>`，相关源码有未提交改动时追加 `-dirty`，
+  构建环境无 git 时为 `+nogit`。由 `cmake/GlobeCoreVersion.cmake` 在**构建期**（非配置期）生成
+  `globecore_version.h` 注入 `core/Version.cpp`，三个宿主（Android AAR / 鸿蒙 HAR / 桌面 Qt）共用同一规则。
+  放构建期是因为 AGP/hvigor 增量构建不重跑 configure，配置期算出的提交号改码后不会刷新。
+- **dirty 判定范围**：默认只看引擎源；宿主自有桥接代码不在引擎源内，需经 `DIRTY_ROOTS` 多值参数一并传入——
+  鸿蒙传引擎源 + `library/src/main/cpp` + `library/src/main/ets`，桌面传引擎源 + Qt 宿主目录，
+  否则只改 NAPI/ArkTS/Qt 桥不会标 dirty，ID 反而给出「源码干净」的错判。多根跨命令行以 `,` 传输
+  （`|` 在 Windows 上是 cmd 管道、会在自定义命令里把参数断成两条；`;` 是 CMake 列表分隔同样不可靠）。
+- **读取**：C++ `globecore::engineVersion()/engineBuildId()`；Kotlin `NativeVersion`；
+  ArkTS `NativeVersion`（HAR 已导出）；引擎初始化日志亦打印一行 `globecore <版本> (build <ID>)`。
+  装机日志的 ID 与当前源码 commit 对得上 = 本次改动确实重编并重链接进了产物；仍是旧 ID = 宿主还在吃旧 HAR/AAR。
+- **历史口径变更**：0.1.4.0 及以前由源码里手工维护 `#define GLOBECORE_BUILD_ID "v0.1.4-日期-序号"`，
+  每次重建手改一行；现已废弃，改码即自动变 ID。
+
+- **0.1.5.0（当前发布）**：四组改动——
+  ① **版本单一真源**：仓库根 `VERSION` 为唯一手写点，`cmake/GlobeCoreVersion.cmake` 构建期生成 `globecore_version.h`
+  注入 `core/Version.cpp`，三宿主各出 `NativeVersion`（Kotlin / ArkTS / 桌面）读 `engineVersion()`/`engineBuildId()`；
+  AAR 文件名与 Maven 坐标、HAR `oh-package.json5` 版本同源，废弃源码里手工维护的 `GLOBECORE_BUILD_ID`；
+  ② **GeoPackage 工程库**：测量/样地按几何类型分表（`measures_point/_line/_polygon`、`survey_point/_polygon`，
+  各表声明具体 `geometry_type_name`）、`photos` 与测量表新增 `remark` 列、建表 `SPATIAL_INDEX=YES` 并对存量库
+  开库自愈补建 rtree、**零面积图层级四至退回 `NULL`**（`<1e-9` 度容差判退化；单个点要素的零面积四至会让
+  ArcMap 10.8 GUI 首屏属性表空白，增量写与整文件导出四处落点全覆盖）；
+  ③ **3D 定位标识**：箭头/引线/蓝点改走新增的纯色无光照通路 `globeFlatColorProgram_`，与 2D 同颜色口径（标识是
+  UI 叠加层，不当地表受光），占位瓦片仍保留 Lambert + rim glow；
+  ④ **鸿蒙触摸桥**：`XComponentBridge::handleLongPress` 落地并透传 ArkTS，回传坐标口径实测为 **surface px**
+  （宿主按 `px ÷ densityPixels` 换算 vp）；长按后抬手补发的单击仍由 native 投递，消费/抑制归宿主。
+  本版**未含**：`pickVectorAll`（重叠要素全候选拾取，方案阶段 2）、要素删除的引擎接口。
+- **0.1.4.0**：三项合入——
   ① **GeoPackage 工程读写**：新增 `bridge/geopackage_io.cpp`，OGR GPKG 驱动实现工程文件（七表：tracks / measures / photos / media_groups / survey_plots / project_meta / layer_refs）整体读写，Kotlin/ArkTS 侧以 JSON 跨桥传输；写入整文件 tmp+rename **原子替换**，五张要素表 **SetFID 落盘**使记录 id 持久化（重写不重编号），读侧缺列宽容回退、写侧整文件重建自动升级 schema；
   ② **着色器精度修复**：顶点着色器中 `vNormal`/`vViewDir` 归一化移至顶点阶段，避免 `mediump` varying 插值大数值 ECEF 坐标丢精度，修复真机 3D 光照无明暗过渡问题（模拟器 SwiftShader 不受影响）；
   ③ **瓦片缓存 MBTiles 后端**：`TileCache` baseDir 以 `.mbtiles` 结尾即走 SQLite 单文件后端（WAL、TMS y 翻转、标准 tiles/metadata 表），tiles 表带扩展列 `added_at`（入库时间 Unix 秒，新建即带、老库打开自动 ALTER 补列、旧行 NULL=未知）；目录式 `<z>/<x>_<y>.tile` 旧布局保留可用，双后端按路径后缀分派。

@@ -1,6 +1,7 @@
 #include "render/Renderer.h"
 
 #include "geom/Matrix4.h"
+#include "core/Version.h"
 #include "globe/MercatorProjection.h"
 #include "globe/Tessellator.h"
 #include "globe/GeographicQuadtree.h"
@@ -19,12 +20,6 @@
 #include <vector>
 
 namespace globecore {
-
-// ── 构建核对 ID（手工维护，用于判别 HAR 是否真正重建并生效）────────────────
-// 每次准备重建 HAR 前，把 GLOBECORE_BUILD_ID 改成一个全新的唯一串（例如末尾序号 +1，或带上你自定义的标记）。
-// 装机日志出现该串 = 跑的确实是你这次改过、并重新构建 + 重新链接的 HAR；
-// 未出现 / 仍是旧串 = app 还在用旧 HAR（引擎源码根本没进设备）。改完务必：重建 HAR → app Sync/ohpm 重新链接 → 卸载重装。
-#define GLOBECORE_BUILD_ID "v0.1.4-20261021-001"
 
 // 祖先链请求深度帽：叶子只向上请求 4 级。更深的祖先拉伸 >16× 已无兜底价值，而链条请求数是
 // 数量倍增器；尤其无金字塔栅格源，低级别粗瓦源窗口≈整幅（单块秒级～十几秒），砍深度直接减掉
@@ -460,6 +455,22 @@ void main() {
 }
 )GLSL";
 
+// ── 3D 定位标识纯色顶点着色器（透视、无光照）───
+// 标识是屏幕恒定的 UI 叠加层，不参与地表明暗：曾复用 globeColorProgram_（为棋盘占位瓦片写的
+// Lambert + rim glow），箭头/引线/蓝点被乘上随地表法向与俯仰变化的光照系数， tilt 越大越暗、
+// 且色相偏蓝，与 2D 的纯色观感不一致；片元改走 kColorFragmentSrc 直通，与 2D 同口径。
+// 顶点布局沿用 [pos3, color4]（pushGlobeColorVert），uMvp 传 viewProjRtc。
+const char *const kGlobeFlatColorVertexSrc = R"GLSL(
+attribute vec3 aPos;
+attribute vec4 aColor;
+uniform mat4 uMvp;
+varying vec4 vColor;
+void main() {
+    gl_Position = uMvp * vec4(aPos, 1.0);
+    vColor = aColor;
+}
+)GLSL";
+
 // 占位顶点：vec2 pos + vec4 color = 6 floats
 constexpr int kColorFloatsPerVertex = 6;
 // 线顶点：vec2 pos + vec2 miter + vec4 color = 8 floats
@@ -483,7 +494,7 @@ constexpr int kGlobePointFloatsPerVertex = 10;
 constexpr int kGlobeIconFloatsPerVertex = 12;
 // 3D 贴地定位标识图标顶点：vec3 pos + vec2 uv + vec4 color = 9 floats（pos 已 RTC 减眼点）
 constexpr int kGlobeFlatIconFloatsPerVertex = 9;
-// 3D 纯色顶点（贴地箭头/引线，复用 globeColorProgram_）：vec3 pos + vec4 color = 7 floats
+// 3D 纯色顶点（贴地箭头/引线/蓝点，走 globeFlatColorProgram_ 无光照通路）：vec3 pos + vec4 color = 7 floats
 constexpr int kGlobeColorFloatsPerVertex = 7;
 // P2.a 3D 矢量贴球高度上夹（米）：face 与 line/outline 同值。**fill 开 glPolygonOffset(+2,+2) 把面深度 push 更远**，
 // 保证同高度的 stroke 后画时能通过 GL_LEQUAL（否则 interior 描边会被自己那层 fill 挡回。—见 Pass 2 注释）；
@@ -633,7 +644,7 @@ inline void pushGlobeFlatIconVert(std::vector<float> &v, const Vec3 &pos, float 
     v.push_back(r); v.push_back(g); v.push_back(b); v.push_back(a);
 }
 
-// 3D 纯色顶点 [pos3, color4]（复用 globeColorProgram_；pos 传入已 RTC 减 eye 的坐标，贴地箭头/引线用）
+// 3D 纯色顶点 [pos3, color4]（globeFlatColorProgram_；pos 传入已 RTC 减 eye 的坐标，贴地箭头/引线用）
 inline void pushGlobeColorVert(std::vector<float> &v, const Vec3 &pos,
                                float r, float g, float b, float a) {
     v.push_back(static_cast<float>(pos.x)); v.push_back(static_cast<float>(pos.y)); v.push_back(static_cast<float>(pos.z));
@@ -1200,6 +1211,14 @@ void Renderer::onSurfaceCreated() {
         gfiMvp_ = globeFlatIconProgram_.uniformLocation("uMvp");
         gfiTexture_ = globeFlatIconProgram_.uniformLocation("uTexture");
     }
+    // 3D 定位标识纯色通路（片元复用 kColorFragmentSrc 直通：标识是 UI 叠加层，不受地表光照）
+    if (!globeFlatColorProgram_.init(kGlobeFlatColorVertexSrc, kColorFragmentSrc)) {
+        LOGE("Renderer: globe flat color shader init failed");
+    } else {
+        gfcPos_ = globeFlatColorProgram_.attribLocation("aPos");
+        gfcColor_ = globeFlatColorProgram_.attribLocation("aColor");
+        gfcMvp_ = globeFlatColorProgram_.uniformLocation("uMvp");
+    }
     if (vboGlobeMesh_ == 0) glGenBuffers(1, &vboGlobeMesh_);
 
     // 文本标注逐帧填充的动态 VBO
@@ -1219,8 +1238,9 @@ void Renderer::onSurfaceCreated() {
     glClearColor(0.05f, 0.08f, 0.12f, 1.0f);
     // 纹理上下文的 GL 状态在绘制时按需设置
     LOGI("Renderer::onSurfaceCreated ok");
-    // 构建核对：打印手工维护的 GLOBECORE_BUILD_ID（定义见本文件顶部），用于确认装机的是否为本次重建的 HAR。
-    LOGI("globecore build id = %s", GLOBECORE_BUILD_ID);
+    // 构建核对：版本取仓根 VERSION、提交号与 dirty 由构建期生成头注入（见 cmake/GlobeCoreVersion.cmake），
+    // 装机日志出现本次 ID = 引擎改动确实重编并重链接进了产物；仍是旧 ID = 宿主还在用旧 HAR/AAR。
+    LOGI("globecore %s (build %s)", engineVersion(), engineBuildId());
 }
 
 void Renderer::onSurfaceChanged(int width, int height) {
@@ -3558,22 +3578,22 @@ void Renderer::drawLocationMarker3D(const Navigator::Camera3D &cam, const Matrix
         line.reserve(2 * kGlobeColorFloatsPerVertex);
         pushGlobeColorVert(line, toRtc(ground), kArrowR, kArrowG, kArrowB, 1.0f);
         pushGlobeColorVert(line, toRtc(center), kArrowR, kArrowG, kArrowB, 1.0f);
-        globeColorProgram_.use();
-        glUniformMatrix4fv(gc3UMvp_, 1, GL_FALSE, viewProjRtc.data());
+        globeFlatColorProgram_.use();
+        glUniformMatrix4fv(gfcMvp_, 1, GL_FALSE, viewProjRtc.data());
         glBindBuffer(GL_ARRAY_BUFFER, vboGlobeMesh_);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(line.size() * sizeof(float)),
                      line.data(), GL_DYNAMIC_DRAW);
         const GLsizei lstride = kGlobeColorFloatsPerVertex * sizeof(float);
-        glEnableVertexAttribArray(gc3APos_);
-        glVertexAttribPointer(gc3APos_, 3, GL_FLOAT, GL_FALSE, lstride, reinterpret_cast<const void *>(0));
-        glEnableVertexAttribArray(gc3AColor_);
-        glVertexAttribPointer(gc3AColor_, 4, GL_FLOAT, GL_FALSE, lstride,
+        glEnableVertexAttribArray(gfcPos_);
+        glVertexAttribPointer(gfcPos_, 3, GL_FLOAT, GL_FALSE, lstride, reinterpret_cast<const void *>(0));
+        glEnableVertexAttribArray(gfcColor_);
+        glVertexAttribPointer(gfcColor_, 4, GL_FLOAT, GL_FALSE, lstride,
                               reinterpret_cast<const void *>(3 * sizeof(float)));
         glLineWidth(2.0f);
         glDrawArrays(GL_LINES, 0, 2);
         glLineWidth(1.0f);
-        glDisableVertexAttribArray(gc3APos_);
-        glDisableVertexAttribArray(gc3AColor_);
+        glDisableVertexAttribArray(gfcPos_);
+        glDisableVertexAttribArray(gfcColor_);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
@@ -3638,11 +3658,11 @@ void Renderer::drawLocationMarker3D(const Navigator::Camera3D &cam, const Matrix
                 }
                 return pts;
             }();
-            globeColorProgram_.use();
-            glUniformMatrix4fv(gc3UMvp_, 1, GL_FALSE, viewProjRtc.data());
+            globeFlatColorProgram_.use();
+            glUniformMatrix4fv(gfcMvp_, 1, GL_FALSE, viewProjRtc.data());
             glBindBuffer(GL_ARRAY_BUFFER, vboGlobeMesh_);
-            glEnableVertexAttribArray(gc3APos_);
-            glEnableVertexAttribArray(gc3AColor_);
+            glEnableVertexAttribArray(gfcPos_);
+            glEnableVertexAttribArray(gfcColor_);
             const GLsizei cstride = kGlobeColorFloatsPerVertex * sizeof(float);
             auto drawDisc = [&](float radiusM, float r, float g, float b) {
                 std::vector<float> verts;
@@ -3655,15 +3675,15 @@ void Renderer::drawLocationMarker3D(const Navigator::Camera3D &cam, const Matrix
                 }
                 glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts.size() * sizeof(float)),
                              verts.data(), GL_DYNAMIC_DRAW);
-                glVertexAttribPointer(gc3APos_, 3, GL_FLOAT, GL_FALSE, cstride, reinterpret_cast<const void *>(0));
-                glVertexAttribPointer(gc3AColor_, 4, GL_FLOAT, GL_FALSE, cstride,
+                glVertexAttribPointer(gfcPos_, 3, GL_FLOAT, GL_FALSE, cstride, reinterpret_cast<const void *>(0));
+                glVertexAttribPointer(gfcColor_, 4, GL_FLOAT, GL_FALSE, cstride,
                                       reinterpret_cast<const void *>(3 * sizeof(float)));
                 glDrawArrays(GL_TRIANGLE_FAN, 0, static_cast<GLsizei>(verts.size() / kGlobeColorFloatsPerVertex));
             };
             drawDisc(ringRm, 1.0f, 1.0f, 1.0f);   // 白边
             drawDisc(dotRm, 0.20f, 0.47f, 0.96f); // 蓝心（≈ #3378F5）
-            glDisableVertexAttribArray(gc3APos_);
-            glDisableVertexAttribArray(gc3AColor_);
+            glDisableVertexAttribArray(gfcPos_);
+            glDisableVertexAttribArray(gfcColor_);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
         }
     }
@@ -3692,20 +3712,20 @@ void Renderer::drawLocationMarker3D(const Navigator::Camera3D &cam, const Matrix
         pushGlobeColorVert(arrow, toRtc(tipW), kArrowR, kArrowG, kArrowB, 1.0f);
         pushGlobeColorVert(arrow, toRtc(nkW), kArrowR, kArrowG, kArrowB, 1.0f);
         pushGlobeColorVert(arrow, toRtc(blW), kArrowR, kArrowG, kArrowB, 1.0f);
-        globeColorProgram_.use();
-        glUniformMatrix4fv(gc3UMvp_, 1, GL_FALSE, viewProjRtc.data());
+        globeFlatColorProgram_.use();
+        glUniformMatrix4fv(gfcMvp_, 1, GL_FALSE, viewProjRtc.data());
         glBindBuffer(GL_ARRAY_BUFFER, vboGlobeMesh_);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(arrow.size() * sizeof(float)),
                      arrow.data(), GL_DYNAMIC_DRAW);
         const GLsizei astride = kGlobeColorFloatsPerVertex * sizeof(float);
-        glEnableVertexAttribArray(gc3APos_);
-        glVertexAttribPointer(gc3APos_, 3, GL_FLOAT, GL_FALSE, astride, reinterpret_cast<const void *>(0));
-        glEnableVertexAttribArray(gc3AColor_);
-        glVertexAttribPointer(gc3AColor_, 4, GL_FLOAT, GL_FALSE, astride,
+        glEnableVertexAttribArray(gfcPos_);
+        glVertexAttribPointer(gfcPos_, 3, GL_FLOAT, GL_FALSE, astride, reinterpret_cast<const void *>(0));
+        glEnableVertexAttribArray(gfcColor_);
+        glVertexAttribPointer(gfcColor_, 4, GL_FLOAT, GL_FALSE, astride,
                               reinterpret_cast<const void *>(3 * sizeof(float)));
         glDrawArrays(GL_TRIANGLES, 0, 6);
-        glDisableVertexAttribArray(gc3APos_);
-        glDisableVertexAttribArray(gc3AColor_);
+        glDisableVertexAttribArray(gfcPos_);
+        glDisableVertexAttribArray(gfcColor_);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
     glDisable(GL_BLEND);
@@ -3853,6 +3873,7 @@ void Renderer::release() {
     globePointProgram_.release();
     globeIconProgram_.release();
     globeFlatIconProgram_.release();
+    globeFlatColorProgram_.release();
     // GPU 拾取通路资源
     pickColorProgram_.release();
     pickLineProgram_.release();

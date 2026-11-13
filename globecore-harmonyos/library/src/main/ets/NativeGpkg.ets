@@ -62,7 +62,7 @@ export class NativeGpkg {
     return gc.nativeGpkgInsertPhoto(path, json);
   }
 
-  /** 更新照片列（键出现才更新）：{"name"?,"groupId"?,"visible"?,"attachments"?,"photo_path"?} */
+  /** 更新照片列（键出现才更新）：{"name"?,"remark"?,"groupId"?,"visible"?,"attachments"?,"photo_path"?} */
   static nativeGpkgUpdatePhoto(path: string, id: number, json: string): boolean {
     return gc.nativeGpkgUpdatePhoto(path, id, json);
   }

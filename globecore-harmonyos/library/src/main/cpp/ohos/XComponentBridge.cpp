@@ -219,6 +219,24 @@ void XComponentBridge::handleTouch(const OH_NativeXComponent_TouchEvent &ev) {
     const float x0 = ev.touchPoints[0].x;
     const float y0 = ev.touchPoints[0].y;
 
+    // 本帧仍按在屏上的触点数与其中最后一个按住的触点：XComponent 通路把第二指落下/抬起
+    // （POINTER_DOWN/POINTER_UP）也上报成 DOWN/UP（个别版本归 UNKNOWN 直接丢），一次捏合的手指数
+    // 逐帧是 1→2→1→0，故「双指降单指」只能按每帧实际触点做边沿判定，不能靠事件类型。
+    // isPressed（API 8+）区分按/抬；整表都未置位时（老 SDK/模拟器不填）退回「列出的都算按着」，
+    // 此时 UP 侧不做交接，交由下一帧 MOVE 的单指接管分支兜住（见下），跳动照样修掉。
+    uint32_t pressed = 0;
+    float pressedX = x0;
+    float pressedY = y0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!ev.touchPoints[i].isPressed) continue;
+        pressed++;
+        pressedX = ev.touchPoints[i].x;
+        pressedY = ev.touchPoints[i].y;
+    }
+    if (pressed == 0 && (ev.type == OH_NATIVEXCOMPONENT_DOWN || ev.type == OH_NATIVEXCOMPONENT_MOVE)) {
+        pressed = n;
+    }
+
     switch (ev.type) {
         case OH_NATIVEXCOMPONENT_DOWN: {
             gDown_ = true;
@@ -245,7 +263,17 @@ void XComponentBridge::handleTouch(const OH_NativeXComponent_TouchEvent &ev) {
             break;
         }
         case OH_NATIVEXCOMPONENT_MOVE: {
-            if (!gDown_) break;
+            if (!gDown_) {
+                // 抬起一指被上报成「整序列结束」后的软续接：剩余手指继续可平移，但本次序列
+                // 不再出单击/惯性（gHadMulti_ 未清，下方 UP 的门控仍然生效）。
+                if (pressed != 1 || !gHadMulti_) break;
+                gDown_ = true;
+                gDragging_ = true;
+                gLastX_ = pressedX;
+                gLastY_ = pressedY;
+                gVelRefTsNs_ = 0;
+                break;
+            }
             if (n >= 2) {
                 const double dist = std::hypot(ev.touchPoints[1].x - x0, ev.touchPoints[1].y - y0);
                 const double cx = (x0 + ev.touchPoints[1].x) * 0.5;
@@ -292,6 +320,17 @@ void XComponentBridge::handleTouch(const OH_NativeXComponent_TouchEvent &ev) {
                 break;
             }
             // 单指平移
+            if (gPinching_) {
+                // 双指刚降为单指（先抬一指，且该抬起未上报成 UP）：本帧只做基准交接，不平移。
+                // 捏合期间 gLastX_/gLastY_ 一直停在整段序列的起点，按它算增量会在抬手瞬间
+                // 甩出一次数百像素的 panByPixels —— 即「松手后地图中心跳动」。
+                gPinching_ = false;
+                gDragging_ = true; // 仍算拖动手势：收尾不出单击
+                gLastX_ = x0;
+                gLastY_ = y0;
+                gVelRefTsNs_ = 0;  // 速度窗口重来，防捏合起点参与惯性初速
+                break;
+            }
             if (!gDragging_) {
                 if (std::fabs(x0 - gDownX_) + std::fabs(y0 - gDownY_) < kTouchSlop) break;
                 gDragging_ = true;
@@ -320,13 +359,25 @@ void XComponentBridge::handleTouch(const OH_NativeXComponent_TouchEvent &ev) {
             const float ux = ev.x; // 事件级 x/y 即触发本次 UP/CANCEL 的触点
             const float uy = ev.y;
             if (host_) host_->cancelPendingLongPress(); // 抬离/取消：长按候选不再成立
+            if (!canceled && pressed >= 1) {
+                // 双指中先抬一指（POINTER_UP 在本通路也上报成 UP）：序列继续，把单指基准交到
+                // 仍按着的那指上，本帧不平移；捏合状态就此结束，后续走单指拖动。
+                // 不复位 gHadMulti_：本次序列出现过双指，收尾仍不起惯性（防捏合甩图）。
+                gPinching_ = false;
+                gDragging_ = true; // 抬手后继续拖动算拖动，不出单击
+                gLastX_ = pressedX;
+                gLastY_ = pressedY;
+                gVelRefTsNs_ = 0;  // 速度窗口重来，防捏合起点参与惯性初速
+                break;
+            }
             if (!canceled && !gDragging_ && !gPinching_ && n == 1) {
                 const double moved = std::fabs(ux - gDownX_) + std::fabs(uy - gDownY_);
                 // 双击放大已移除：单指原地抬起即为单击，直接投递确认
                 //（deadline 传当前时刻，渲染线程下一帧触发回调；经 host 通路转投 ArkTS 主线程）。
-                // 不再以 !gLongPressFired_ 否决：当前长按 handleLongPress 是空实现（TODO），若让它
-                // 抑制单击，会把「原地按住稍久（≥长按时长）的正常点击」吞掉——测量时用户常瞄得久，
-                // 表现为首个测点无反应、连点几下（变快）才生效。长按功能真正实现后，应由长按自身决定消费/抑制。
+                // 不再以 !gLongPressFired_ 否决：handleLongPress 已实现（置标志 + 透传 ArkTS），但它只
+                // 表达「按住到点」这一事实，不判定用户是否还想点击——若在这里否决单击，会把「原地按住
+                // 稍久的正常点击」吞掉（测量时用户常瞄得久，表现为首个测点无反应）。消费/抑制归宿主：
+                // 长按回调里落点了业务动作的，由宿主自设时间/半径窗口吃掉紧随其后的 UP 单击。
                 if (moved < kTouchSlop && host_ != nullptr) {
                     host_->postPendingTap(ux, uy, steadyNowNs());
                 }
@@ -348,18 +399,14 @@ void XComponentBridge::handleTouch(const OH_NativeXComponent_TouchEvent &ev) {
                     }
                 }
             }
-            // 双指中抬起一指（仍 n>=2 之外）：保持序列；全指抬离才复位
-            if (n <= 1 && !canceled) {
-                // 剩余无指：复位一次手势序列
+            // 全指抬离/取消：复位本次按下序列（gHadMulti_ 留到下次 DOWN 才复位，MOVE 侧的
+            // 软续接与上方惯性门控都要用它）。
+            // 旧口径（不填 isPressed）下 n>=2 的 UP 即「双指还剩一指」：这里保序列、保 gPinching_，
+            // 基准交接交给下一帧 MOVE —— 那帧的 touchPoints[0] 才是确定的剩余手指。
+            if (canceled || n <= 1) {
                 gDown_ = false;
                 gDragging_ = false;
                 gPinching_ = false;
-            } else if (canceled) {
-                gDown_ = false;
-                gDragging_ = false;
-                gPinching_ = false;
-            } else if (n == 1) {
-                gPinching_ = false; // 从双指降为单指
             }
             break;
         }

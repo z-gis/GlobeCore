@@ -199,6 +199,9 @@ export class MapGestures {
       this.pinchInProgress = false;
       this.lastPinchAngleRad = Number.NaN;
       this.lastPinchCentroidY = Number.NaN;
+      // 双指降单指：清空速度采样。samples 停在捏合前的单指帧，留着会让剩余手指的第一次 MOVE
+      // 按陈旧增量平移、收尾 UP 又按陈旧采样起惯性，两处都表现为松手瞬间地图中心跳动。
+      this.samples = [];
     }
     if (this.fingers.size !== 0 || canceled) {
       // 仍有手指按着（双指降单指）或事件取消：长按候选不再成立

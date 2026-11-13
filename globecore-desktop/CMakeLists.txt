@@ -198,6 +198,8 @@ endif()
 # ==================== 引擎源（与鸿蒙清单同一集合，仅去 jni/）====================
 add_library(globecore STATIC
         ${GLOBECORE_ENGINE_ROOT}/core/GlobeEngine.cpp
+        # 库版本/构建 ID（值由仓根 cmake/GlobeCoreVersion.cmake 构建期生成，三宿主同源）
+        ${GLOBECORE_ENGINE_ROOT}/core/Version.cpp
         ${GLOBECORE_ENGINE_ROOT}/navigator/Navigator.cpp
         ${GLOBECORE_ENGINE_ROOT}/globe/MercatorProjection.cpp
         ${GLOBECORE_ENGINE_ROOT}/globe/Wgs84Globe.cpp
@@ -234,6 +236,15 @@ add_library(globecore STATIC
         ${GLOBECORE_ENGINE_ROOT}/bridge/gdal_info.cpp
         ${GLOBECORE_ENGINE_ROOT}/bridge/layer_info.cpp
         ${GLOBECORE_ENGINE_ROOT}/bridge/vector_io.cpp)
+
+# 库版本 / 构建 ID 注入（真源：仓根 VERSION + git 提交；与 Android/鸿蒙共用同一模块，见其头注释）
+if(NOT DEFINED GLOBECORE_REPO_ROOT)
+    get_filename_component(GLOBECORE_REPO_ROOT "${GLOBECORE_ENGINE_ROOT}/../../../.." ABSOLUTE)
+endif()
+include("${GLOBECORE_REPO_ROOT}/cmake/GlobeCoreVersion.cmake")
+globecore_version_setup(TARGET globecore ENGINE_SRC_ROOT "${GLOBECORE_ENGINE_ROOT}"
+        # dirty 范围含桌面宿主自身（Qt 窗口/GL 垫片/兼容层），改它们同样体现在构建 ID
+        DIRTY_ROOTS "${GLOBECORE_ENGINE_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # 引擎以引擎根为基准包含自身头（"core/GlobeEngine.h"），三方头以 include/ 为基准（<curl/curl.h>、"gdal/xxx.h"）
 target_include_directories(globecore PUBLIC

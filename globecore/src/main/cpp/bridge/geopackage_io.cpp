@@ -175,28 +175,247 @@ static OGRSpatialReference *makeWgs84() {
     return srs;
 }
 
-static void createLayerFields(OGRLayer *layer, const std::vector<std::pair<const char *, OGRFieldType>> &fields,
-                              const std::vector<int> &widths = {}) {
+static void createLayerFields(OGRLayer *layer, const std::vector<std::pair<const char *, OGRFieldType>> &fields) {
     for (size_t i = 0; i < fields.size(); i++) {
         OGRFieldDefn fd(fields[i].first, fields[i].second);
-        if (i < widths.size() && widths[i] > 0) fd.SetWidth(widths[i]);
+        // 文本字段长度统一 255（ArcMap 10.8 读侧声明口径；SQLite 不校验 TEXT(n)，不影响实际存储）
+        if (fields[i].second == OFTString) fd.SetWidth(255);
         layer->CreateField(&fd);
     }
+}
+
+/**
+ * 要素层创建选项：关掉 RTree 空间索引。
+ *
+ * GeoPackage 驱动默认为每个要素层建 rtree_<table>_<col> 虚拟表 + 一组 INSERT/UPDATE/DELETE
+ * 触发器，触发器体引用 GDAL 在 SQLite 连接上注册的 ST_IsEmpty / ST_MinX / ST_MaxX / ST_MinY /
+ * ST_MaxY 扩展函数。这些函数只存在于 GDAL（或 libgpkg）运行时；app 侧日常业务写入走
+ * Android 框架 SQLiteDatabase 做增量 DML，函数不存在 → 每次 INSERT/UPDATE 在编译触发器时
+ * 直接失败（no such function: ST_IsEmpty），整条采集链路静默丢数据（0.4.1.x 现场事故）。
+ * 空间索引是可选优化（gpkg 1.2 允许无 gpkg_rtree_index 扩展注册），ArcGIS/QGIS 读取不依赖它，
+ * 故建库时即不创建，而不是建完再删——删得掉触发器，但删的动作本身也要在纯 SQLite 里发生。
+ */
+static char **noSpatialIndexOptions() {
+    static char *kSpatialIndexOff[] = {const_cast<char *>("SPATIAL_INDEX=NO"), nullptr};
+    return kSpatialIndexOff;
+}
+
+// ---- 按几何类型分表（拆表）----
+
+/**
+ * 量测/样地一张表混存点线面时，gpkg_geometry_columns 只能声明 GEOMETRY，
+ * ArcMap 10.8 的 Describe.shapeType 按**首个要素**猜类型（点→Point 或 Multipoint），
+ * 其余类型的要素被吞：GetCount 与游标行数不一致（实测 3 条量测只出 1 条、面样地整层丢），
+ * 空表更直接判成 Any，游标报「不支持此几何类型」、要素转要素类报 ERROR 000210。
+ * GeoPackage 允许把 geometry_type_name 写实（POINT/LINESTRING/POLYGON），故按类型拆表，
+ * 每张表只存一种几何——这也是 ArcGIS/QGIS 侧唯一可靠的读法。
+ * 读侧对老库的单表 measures/survey_plots 仍兼容（见 readGeoPackage）。
+ */
+static const char *measureTableOf(const std::string &type) {
+    if (type == "point") return "measures_point";
+    if (type == "area" || type == "polygon") return "measures_polygon";
+    // distance / line / angle 及未知类型一律按线
+    return "measures_line";
+}
+
+static const char *surveyTableOf(const std::string &plotType) {
+    return plotType == "point" ? "survey_point" : "survey_polygon";
+}
+
+/**
+ * 按声明类型构造几何。点列不足以构成该类型时返回 nullptr（该要素写空几何），
+ * **绝不把异型几何塞进写实类型的层**——OGR 会拒绝 SetGeometry，整条要素静默丢失。
+ */
+static OGRGeometry *buildMeasureGeom(const std::string &type, const std::vector<double> &pts) {
+    if (type == "point")
+        return pts.size() >= 3 ? new OGRPoint(pts[0], pts[1], pts[2]) : nullptr;
+    if (type == "area" || type == "polygon")
+        return pts.size() >= 9 ? pointsToPolygon(pts) : nullptr;   // 面至少 3 个拐点
+    return pts.size() >= 6 ? pointsToLine(pts) : nullptr;          // 线至少 2 点
+}
+
+static OGRGeometry *buildSurveyGeom(const std::string &plotType, const std::vector<double> &pts) {
+    if (plotType == "point")
+        return pts.size() >= 3 ? new OGRPoint(pts[0], pts[1], pts[2]) : nullptr;
+    return pts.size() >= 9 ? pointsToPolygon(pts) : nullptr;
 }
 
 // ---- GeoPackage 写入 ----
 
 /**
  * 创建 GeoPackage 文件并写入工程数据。
- * 表结构：
- *   - tracks:        LineString, name, date, color, hidden, line_width
- *   - measures:      Geometry(Point/LineString/Polygon), name, date, type, result, color, hidden, closed, line_width
- *   - photos:        Point, name, photo_path, timestamp, attachments(JSON), visible, group_id
- *   - media_groups:  (非空间) name, created_time, visible（fid 即 id）
- *   - survey_plots:  Geometry(Point/Polygon), name, plot_type, attributes(JSON)
- *   - project_meta:  key, value
- *   - layer_refs:    layer_path
+ * 表结构（空间表按几何类型拆分，每层 gpkg_geometry_columns 写实类型，ArcGIS/QGIS 可靠识别）：
+ *   - tracks:           LineString, name, date, color, hidden, line_width
+ *   - measures_point:   Point, name, date, type, result, color, hidden, closed, line_width
+ *   - measures_line:    LineString, 同上
+ *   - measures_polygon: Polygon, 同上
+ *   - photos:           Point, name, photo_path, timestamp, attachments(JSON), visible, group_id
+ *   - media_groups:     (非空间) name, created_time, visible（fid 即 id）
+ *   - survey_point:     Point, name, plot_type, attributes(JSON)
+ *   - survey_polygon:   Polygon, 同上
+ *   - project_meta:     key, value
+ *   - layer_refs:       layer_path
+ * 老库的 measures / survey_plots 混装单表不再创建；读取侧仍兼容（见 readGeoPackage），
+ * 原地迁移见 Android GeoPackageDml.prepareSchema 与鸿蒙 gpkgPrepareSchema。
  */
+/** 点层四至写成「包住全部要素再外扩」的实心框（鸿蒙侧同口径见 bridge/geopackage_core.cpp
+ *  padPointExtents，那边的基准是 rtree 单元并框）。
+ *  ArcMap 10.8 GUI 属性表首屏按 gpkg_contents 四至做空间枚举取 OID：紧框的框边会切进自己的点
+ *  （实测旧库 3 点只出深在框内的 fid1），留 NULL 又少读最后一行（实测 4 行只出 1/2/3、单点层 0 行，
+ *  双击列头才补齐）；只有严格包住每个要素的实心框出得全。外扩 5e-4 度（≈55 m，图上不可见）。
+ *  本文件建库走 SPATIAL_INDEX=NO（Android 的 GDAL SQLite 没编 ST_*，带触发器会编译失败静默丢数据），
+ *  没有 rtree 单元可量，故基准取 OGR 的层内存并框——由要素几何算出，重复导出不会把框越写越大。 */
+static void padPointExtents(GDALDataset *ds) {
+    static const double kPad = 0.0005;
+    for (int i = 0; i < ds->GetLayerCount(); i++) {
+        OGRLayer *ly = ds->GetLayer(i);
+        if (ly == nullptr) continue;
+        OGRwkbGeometryType gt = wkbFlatten(ly->GetGeomType());
+        if (gt != wkbPoint && gt != wkbMultiPoint) continue;   // 线/面有面积、实测显示正常
+        OGREnvelope env;
+        if (ly->GetExtent(&env, TRUE) != OGRERR_NONE) continue;  // 空层：四至留给上面的退化规则
+        char sql[640];
+        snprintf(sql, sizeof(sql),
+                 "UPDATE gpkg_contents SET min_x=%.9f, max_x=%.9f, min_y=%.9f, max_y=%.9f"
+                 " WHERE table_name='%s'",
+                 fmax(-180.0, env.MinX - kPad), fmin(180.0, env.MaxX + kPad),
+                 fmax(-90.0, env.MinY - kPad), fmin(90.0, env.MaxY + kPad),
+                 ly->GetName());
+        CPLErrorReset();
+        OGRLayer *res = ds->ExecuteSQL(sql, nullptr, "SQLITE");
+        if (res != nullptr) ds->ReleaseResultSet(res);
+    }
+}
+
+/** Android 框架 SQLiteDatabase 没编 rtree 模块（logcat 实测 CREATE VIRTUAL TABLE ... USING rtree
+ *  报 no such module: rtree），Kotlin 侧既建不了也删不了 rtree 虚拟表：旧包清老库索引时影子表
+ *  （普通表）删得掉、虚拟表删不掉，留下的半残目录项让 ArcMap 10.8 打开属性表直接报
+ *  「无法确定 OID」（arcpy/GDAL 读同一张表却全绿，故 provider 侧检查反证不了它）。
+ *  GDAL 自带 SQLite 编了 rtree，故索引统一在此重建：逐表 DROP 旧 rtree 对象 → CREATE VIRTUAL
+ *  TABLE → 按 OGR 包络逐要素灌格 → 登记 gpkg_extensions → 点层四至写成外扩实心框。
+ *  **不建触发器**：GDAL 默认那组触发器引用 ST_*，app 侧框架 SQLite 增量写会在编译触发器时失败
+ *  并静默丢数据（0.4.1.x 事故）；索引改由 app 在每笔增量写提交后调本函数整体重建。幂等。 */
+static bool rebuildSpatialIndex(const std::string &filePath) {
+    GDALAllRegister();
+    GDALDataset *ds = static_cast<GDALDataset *>(
+            GDALOpenEx(filePath.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE, nullptr, nullptr, nullptr));
+    if (ds == nullptr) {
+        LOGE("rebuildSpatialIndex 打开失败: %s %s", filePath.c_str(), CPLGetLastErrorMsg());
+        return false;
+    }
+    auto exec = [ds](const std::string &sql) {
+        CPLErrorReset();
+        OGRLayer *res = ds->ExecuteSQL(sql.c_str(), nullptr, "SQLITE");
+        if (res != nullptr) ds->ReleaseResultSet(res);
+        return CPLGetLastErrorType() == CE_None;
+    };
+    auto sqlQuote = [](const std::string &s) {
+        std::string out;
+        for (char ch : s) {
+            if (ch == '\'') out += "''";
+            else out += ch;
+        }
+        return out;
+    };
+
+    struct GeomCol {
+        std::string table, col, gtype;
+    };
+    std::vector<GeomCol> cols;
+    if (OGRLayer *gc = ds->ExecuteSQL(
+                "SELECT table_name, column_name, geometry_type_name FROM gpkg_geometry_columns",
+                nullptr, "SQLITE")) {
+        for (OGRFeature *f = gc->GetNextFeature(); f != nullptr; f = gc->GetNextFeature()) {
+            cols.push_back(GeomCol{f->GetFieldAsString(0), f->GetFieldAsString(1), f->GetFieldAsString(2)});
+            OGRFeature::DestroyFeature(f);
+        }
+        ds->ReleaseResultSet(gc);
+    }
+
+    for (const GeomCol &c : cols) {
+        const std::string rtab = "rtree_" + c.table + "_" + c.col;
+        // 半残索引（影子表实体已丢）DROP 虚拟表会失败：吞掉，残留目录项走 writable_schema 直删
+        exec("DROP TABLE IF EXISTS \"" + rtab + "\"");
+        std::vector<std::string> left;
+        if (OGRLayer *q = ds->ExecuteSQL(
+                    ("SELECT name FROM sqlite_master WHERE name='" + sqlQuote(rtab) +
+                            "' OR name LIKE '" + sqlQuote(rtab) + "_%'").c_str(), nullptr, "SQLITE")) {
+            for (OGRFeature *f = q->GetNextFeature(); f != nullptr; f = q->GetNextFeature()) {
+                left.push_back(f->GetFieldAsString(0));
+                OGRFeature::DestroyFeature(f);
+            }
+            ds->ReleaseResultSet(q);
+        }
+        if (!left.empty()) {
+            exec("PRAGMA writable_schema=ON");
+            for (const std::string &n : left)
+                exec("DELETE FROM sqlite_master WHERE name='" + sqlQuote(n) + "'");
+            exec("PRAGMA writable_schema=OFF");
+            // 直删目录项不改 schema cookie，同连接缓存还是旧的：RESET 强制重读（老 SQLite 无此值则忽略）
+            exec("PRAGMA writable_schema=RESET");
+            LOGW("rebuildSpatialIndex: %s 直删残留目录项 %zu 个", rtab.c_str(), left.size());
+        }
+        if (!exec("CREATE VIRTUAL TABLE \"" + rtab + "\" USING rtree(id, minx, maxx, miny, maxy)")) {
+            LOGE("rebuildSpatialIndex: %s 建虚拟表失败 %s", rtab.c_str(), CPLGetLastErrorMsg());
+            continue;
+        }
+        double box[4] = {0, 0, 0, 0};
+        bool hasBox = false;
+        long filled = 0;
+        OGRLayer *ly = ds->GetLayerByName(c.table.c_str());
+        if (ly != nullptr) {
+            ly->ResetReading();
+            for (OGRFeature *f = ly->GetNextFeature(); f != nullptr; f = ly->GetNextFeature()) {
+                OGRGeometry *g = f->GetGeometryRef();
+                if (g != nullptr && !g->IsEmpty()) {
+                    OGREnvelope e;
+                    g->getEnvelope(&e);
+                    char sql[512];
+                    snprintf(sql, sizeof(sql),
+                             "INSERT INTO \"%s\" (id, minx, maxx, miny, maxy)"
+                             " VALUES (%lld, %.17g, %.17g, %.17g, %.17g)",
+                             rtab.c_str(), (long long) f->GetFID(),
+                             e.MinX, e.MaxX, e.MinY, e.MaxY);
+                    if (exec(sql)) filled++;
+                    if (!hasBox) {
+                        box[0] = e.MinX; box[1] = e.MaxX; box[2] = e.MinY; box[3] = e.MaxY;
+                        hasBox = true;
+                    } else {
+                        box[0] = fmin(box[0], e.MinX); box[1] = fmax(box[1], e.MaxX);
+                        box[2] = fmin(box[2], e.MinY); box[3] = fmax(box[3], e.MaxY);
+                    }
+                }
+                OGRFeature::DestroyFeature(f);
+            }
+        }
+        exec("CREATE TABLE IF NOT EXISTS gpkg_extensions (table_name TEXT, column_name TEXT, "
+             "extension_name TEXT NOT NULL, definition TEXT NOT NULL, scope TEXT NOT NULL, "
+             "CONSTRAINT ge_tce UNIQUE (table_name, column_name, extension_name))");
+        exec("INSERT OR REPLACE INTO gpkg_extensions (table_name, column_name, extension_name,"
+             " definition, scope) VALUES ('" + sqlQuote(c.table) + "','" + sqlQuote(c.col) +
+             "','gpkg_rtree_index','F.3 RTree Spatial Index','write-only')");
+        if (c.gtype == "POINT" || c.gtype == "MULTIPOINT") {
+            char sql[512];
+            if (!hasBox) {
+                snprintf(sql, sizeof(sql),
+                         "UPDATE gpkg_contents SET min_x=NULL, max_x=NULL, min_y=NULL, max_y=NULL"
+                         " WHERE table_name='%s'", sqlQuote(c.table).c_str());
+            } else {
+                snprintf(sql, sizeof(sql),
+                         "UPDATE gpkg_contents SET min_x=%.9f, max_x=%.9f, min_y=%.9f, max_y=%.9f"
+                         " WHERE table_name='%s'",
+                         fmax(-180.0, box[0] - 0.0005), fmin(180.0, box[1] + 0.0005),
+                         fmax(-90.0, box[2] - 0.0005), fmin(90.0, box[3] + 0.0005),
+                         sqlQuote(c.table).c_str());
+            }
+            exec(sql);
+        }
+        LOGI("rebuildSpatialIndex: %s 灌入 %ld 格", rtab.c_str(), filled);
+    }
+    GDALClose(ds);
+    return true;
+}
+
 static bool writeGeoPackage(const std::string &filePath, const std::string &projectJson) {
     GDALAllRegister();
 
@@ -228,7 +447,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
     {
         OGRSpatialReference *srs = makeWgs84();
         // 几何均为三维（点列含 alt）：必须建 25D 层，否则 gpkg_geometry_columns.z 落成 0，与实际 blob 不符
-        OGRLayer *layer = ds->CreateLayer("tracks", srs, wkbLineString25D, nullptr);
+        OGRLayer *layer = ds->CreateLayer("tracks", srs, wkbLineString25D, noSpatialIndexOptions());
         srs->Release();
         if (layer != nullptr) {
             createLayerFields(layer, {
@@ -237,7 +456,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
                     {"color",      OFTString},
                     {"hidden",     OFTInteger},
                     {"line_width", OFTInteger},
-            }, {256, 64, 16, 0, 0});
+            });
 
             const JsonValue &tracks = root.at("tracks");
             if (tracks.isArray()) {
@@ -262,56 +481,71 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
         }
     }
 
-    // ---- measures 图层 ----
+    // ---- measures 分表（measures_point / measures_line / measures_polygon）----
     {
+        struct MeasureSlot {
+            const char *table;
+            OGRwkbGeometryType gtype;
+            OGRLayer *layer;
+        };
+        MeasureSlot slots[] = {
+                {"measures_point",   wkbPoint25D,      nullptr},
+                {"measures_line",    wkbLineString25D, nullptr},
+                {"measures_polygon", wkbPolygon25D,    nullptr},
+        };
         OGRSpatialReference *srs = makeWgs84();
-        OGRLayer *layer = ds->CreateLayer("measures", srs, wkbUnknown, nullptr);
-        srs->Release();
-        if (layer != nullptr) {
-            createLayerFields(layer, {
+        for (MeasureSlot &s : slots) {
+            // 三张层一律建（当前无该型要素时为空层）：写实类型后空层在 ArcMap 里 shapeType
+            // 仍来自 gpkg_geometry_columns，不像老版空 GEOMETRY 表判成 Any 而不可用。
+            s.layer = ds->CreateLayer(s.table, srs, s.gtype, noSpatialIndexOptions());
+            if (s.layer == nullptr) {
+                LOGE("CreateLayer %s 失败", s.table);
+                continue;
+            }
+            createLayerFields(s.layer, {
                     {"name",       OFTString},
                     {"date",       OFTString},
                     {"type",       OFTString},
                     {"result",     OFTString},
+                    {"remark",     OFTString},
                     {"color",      OFTString},
                     {"hidden",     OFTInteger},
                     {"closed",     OFTInteger},
                     {"line_width", OFTInteger},
-            }, {256, 64, 64, 512, 16, 0, 0, 0});
+            });
+        }
+        srs->Release();
 
-            const JsonValue &measures = root.at("measures");
-            if (measures.isArray()) {
-                for (const JsonValue &m : measures.arr) {
-                    OGRFeature *feat = OGRFeature::CreateFeature(layer->GetLayerDefn());
-                    const long long recId = jsonInt(m, "id", 0);
-                    if (recId > 0) feat->SetFID((GIntBig) recId);
-                    std::string type = jsonStr(m, "type");
-                    setFieldStr(feat, "name", jsonStr(m, "name"));
-                    setFieldStr(feat, "date", jsonStr(m, "date"));
-                    setFieldStr(feat, "type", type);
-                    setFieldStr(feat, "result", jsonStr(m, "result"));
-                    setFieldStr(feat, "color", jsonStr(m, "color"));
-                    setFieldBool(feat, "hidden", jsonBool(m, "hidden"));
-                    setFieldBool(feat, "closed", jsonBool(m, "closed"));
-                    setFieldInt(feat, "line_width", jsonInt(m, "lineWidth", 3));
+        const JsonValue &measures = root.at("measures");
+        if (measures.isArray()) {
+            for (const JsonValue &m : measures.arr) {
+                const std::string type = jsonStr(m, "type");
+                OGRLayer *layer = nullptr;
+                for (MeasureSlot &s : slots)
+                    if (strcmp(s.table, measureTableOf(type)) == 0) layer = s.layer;
+                if (layer == nullptr) continue;
 
-                    std::vector<double> pts;
-                    jsonPoints(m, pts);
-                    OGRGeometry *geom;
-                    if (type == "point" && pts.size() >= 3) {
-                        geom = new OGRPoint(pts[0], pts[1], pts[2]);
-                    } else if (type == "area" || type == "polygon") {
-                        geom = pointsToPolygon(pts);
-                    } else {
-                        // distance / line / angle 均为线
-                        geom = pointsToLine(pts);
-                    }
-                    feat->SetGeometryDirectly(geom);
-                    if (layer->CreateFeature(feat) != OGRERR_NONE) {
-                        LOGE("measures 要素写入失败");
-                    }
-                    OGRFeature::DestroyFeature(feat);
+                OGRFeature *feat = OGRFeature::CreateFeature(layer->GetLayerDefn());
+                const long long recId = jsonInt(m, "id", 0);
+                if (recId > 0) feat->SetFID((GIntBig) recId);
+                setFieldStr(feat, "name", jsonStr(m, "name"));
+                setFieldStr(feat, "date", jsonStr(m, "date"));
+                setFieldStr(feat, "type", type);
+                setFieldStr(feat, "result", jsonStr(m, "result"));
+                setFieldStr(feat, "remark", jsonStr(m, "remark"));
+                setFieldStr(feat, "color", jsonStr(m, "color"));
+                setFieldBool(feat, "hidden", jsonBool(m, "hidden"));
+                setFieldBool(feat, "closed", jsonBool(m, "closed"));
+                setFieldInt(feat, "line_width", jsonInt(m, "lineWidth", 3));
+
+                std::vector<double> pts;
+                jsonPoints(m, pts);
+                OGRGeometry *geom = buildMeasureGeom(type, pts);
+                if (geom != nullptr) feat->SetGeometryDirectly(geom);
+                if (layer->CreateFeature(feat) != OGRERR_NONE) {
+                    LOGE("%s 要素写入失败", layer->GetName());
                 }
+                OGRFeature::DestroyFeature(feat);
             }
         }
     }
@@ -339,7 +573,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
 
         OGRSpatialReference *srs = makeWgs84();
         // 拍照点位几何带 alt：同 tracks，建 25D 层让 z 声明正确
-        OGRLayer *layer = ds->CreateLayer("photos", srs, wkbPoint25D, nullptr);
+        OGRLayer *layer = ds->CreateLayer("photos", srs, wkbPoint25D, noSpatialIndexOptions());
         srs->Release();
         if (layer != nullptr) {
             createLayerFields(layer, {
@@ -350,7 +584,8 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
                     {"attachments", OFTString},
                     {"visible",     OFTInteger},
                     {"group_id",    OFTInteger64},
-            }, {256, 0, 0, 0, 0, 0, 0});
+                    {"remark",      OFTString},
+            });
 
             const JsonValue &photos = root.at("photos");
             if (photos.isArray()) {
@@ -359,6 +594,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
                     const long long recId = jsonInt(p, "id", 0);
                     if (recId > 0) feat->SetFID((GIntBig) recId);
                     setFieldStr(feat, "name", jsonStr(p, "name"));
+                    setFieldStr(feat, "remark", jsonStr(p, "remark"));
                     setFieldInt(feat, "timestamp", jsonInt(p, "timestamp"));
                     // attachments 数组整体序列化为 JSON 字符串存列；
                     // photo_path 列继续写入（= 首个附件 path），供 QGIS 直接查看主照片
@@ -428,7 +664,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
                     {"name",         OFTString},
                     {"created_time", OFTInteger64},
                     {"visible",      OFTInteger},
-            }, {256, 0, 0});
+            });
 
             const JsonValue &groups = root.at("mediaGroups");
             if (groups.isArray()) {
@@ -448,48 +684,61 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
         }
     }
 
-    // ---- survey_plots 图层 ----
+    // ---- survey_plots 分表（survey_point / survey_polygon）----
     {
+        struct SurveySlot {
+            const char *table;
+            OGRwkbGeometryType gtype;
+            OGRLayer *layer;
+        };
+        SurveySlot slots[] = {
+                {"survey_point",   wkbPoint25D,   nullptr},
+                {"survey_polygon", wkbPolygon25D, nullptr},
+        };
         OGRSpatialReference *srs = makeWgs84();
-        OGRLayer *layer = ds->CreateLayer("survey_plots", srs, wkbUnknown, nullptr);
-        srs->Release();
-        if (layer != nullptr) {
-            createLayerFields(layer, {
-                    {"name",       OFTString},
-                    {"plot_type",  OFTString},
+        for (SurveySlot &s : slots) {
+            s.layer = ds->CreateLayer(s.table, srs, s.gtype, noSpatialIndexOptions());
+            if (s.layer == nullptr) {
+                LOGE("CreateLayer %s 失败", s.table);
+                continue;
+            }
+            createLayerFields(s.layer, {
+                    {"name",      OFTString},
+                    {"plot_type", OFTString},
                     {"attributes", OFTString},
-            }, {256, 64, 4096});
+            });
+        }
+        srs->Release();
 
-            const JsonValue &plots = root.at("surveyPlots");
-            if (plots.isArray()) {
-                for (const JsonValue &s : plots.arr) {
-                    OGRFeature *feat = OGRFeature::CreateFeature(layer->GetLayerDefn());
-                    const long long recId = jsonInt(s, "id", 0);
-                    if (recId > 0) feat->SetFID((GIntBig) recId);
-                    std::string plotType = jsonStr(s, "plotType");
-                    setFieldStr(feat, "name", jsonStr(s, "name"));
-                    setFieldStr(feat, "plot_type", plotType);
-                    const JsonValue &attrs = s.at("attributes");
-                    if (attrs.type != JsonValue::Type::Null) {
-                        std::string attrsJson;
-                        writeJsonValue(attrsJson, attrs);
-                        setFieldStr(feat, "attributes", attrsJson);
-                    }
+        const JsonValue &plots = root.at("surveyPlots");
+        if (plots.isArray()) {
+            for (const JsonValue &s : plots.arr) {
+                const std::string plotType = jsonStr(s, "plotType");
+                OGRLayer *layer = nullptr;
+                for (SurveySlot &sl : slots)
+                    if (strcmp(sl.table, surveyTableOf(plotType)) == 0) layer = sl.layer;
+                if (layer == nullptr) continue;
 
-                    std::vector<double> pts;
-                    jsonPoints(s, pts);
-                    OGRGeometry *geom;
-                    if (plotType == "point" && pts.size() >= 3) {
-                        geom = new OGRPoint(pts[0], pts[1], pts[2]);
-                    } else {
-                        geom = pointsToPolygon(pts);
-                    }
-                    feat->SetGeometryDirectly(geom);
-                    if (layer->CreateFeature(feat) != OGRERR_NONE) {
-                        LOGE("survey_plots 要素写入失败");
-                    }
-                    OGRFeature::DestroyFeature(feat);
+                OGRFeature *feat = OGRFeature::CreateFeature(layer->GetLayerDefn());
+                const long long recId = jsonInt(s, "id", 0);
+                if (recId > 0) feat->SetFID((GIntBig) recId);
+                setFieldStr(feat, "name", jsonStr(s, "name"));
+                setFieldStr(feat, "plot_type", plotType);
+                const JsonValue &attrs = s.at("attributes");
+                if (attrs.type != JsonValue::Type::Null) {
+                    std::string attrsJson;
+                    writeJsonValue(attrsJson, attrs);
+                    setFieldStr(feat, "attributes", attrsJson);
                 }
+
+                std::vector<double> pts;
+                jsonPoints(s, pts);
+                OGRGeometry *geom = buildSurveyGeom(plotType, pts);
+                if (geom != nullptr) feat->SetGeometryDirectly(geom);
+                if (layer->CreateFeature(feat) != OGRERR_NONE) {
+                    LOGE("%s 要素写入失败", layer->GetName());
+                }
+                OGRFeature::DestroyFeature(feat);
             }
         }
     }
@@ -501,7 +750,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
             createLayerFields(layer, {
                     {"key",   OFTString},
                     {"value", OFTString},
-            }, {256, 4096});
+            });
 
             auto writeMeta = [layer](const char *key, const std::string &value) {
                 if (value.empty()) return;
@@ -525,7 +774,7 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
         if (layer != nullptr) {
             createLayerFields(layer, {
                     {"layer_path", OFTString},
-            }, {4096});
+            });
 
             const JsonValue &refs = root.at("layerRefs");
             if (refs.isArray()) {
@@ -539,6 +788,21 @@ static bool writeGeoPackage(const std::string &filePath, const std::string &proj
             }
         }
     }
+
+    // 零面积四至退回 NULL：单个点要素（或南北向退化的线）经 GDAL 自动写四至后 min_x≈max_x、
+    // min_y≈max_y，ArcMap 10.8 GUI 首屏按四至做空间枚举读不到 OID，属性表空白。退化判定用
+    // <1e-9 度容差而非严格相等——单点坐标经 float 往返会差 ~1e-14，严格相等永不成立。
+    {
+        CPLErrorReset();
+        OGRLayer *fixRes = ds->ExecuteSQL(
+                "UPDATE gpkg_contents SET min_x=NULL, max_x=NULL, min_y=NULL, max_y=NULL"
+                " WHERE data_type='features' AND min_x IS NOT NULL"
+                " AND abs(max_x - min_x) < 1e-9 AND abs(max_y - min_y) < 1e-9",
+                nullptr, "SQLITE");
+        if (fixRes != nullptr) ds->ReleaseResultSet(fixRes);
+    }
+
+    padPointExtents(ds);
 
     GDALClose(ds);
     // POSIX rename 原子替换已存在目标；失败时保留 .tmp 供排查，正式文件仍是上次完整副本
@@ -694,6 +958,7 @@ static void readSpatialLayer(GDALDataset *ds, const char *layerName, std::string
             outStrField(out, "date", getFieldStr(feat, "date"), first);
             outStrField(out, "type", getFieldStr(feat, "type"), first);
             outStrField(out, "result", getFieldStr(feat, "result"), first);
+            outStrField(out, "remark", getFieldStr(feat, "remark"), first);
             outStrField(out, "color", getFieldStr(feat, "color"), first);
             outBoolField(out, "hidden", getFieldInt(feat, "hidden") != 0, first);
             outBoolField(out, "closed", getFieldInt(feat, "closed") != 0, first);
@@ -704,6 +969,7 @@ static void readSpatialLayer(GDALDataset *ds, const char *layerName, std::string
             outIntField(out, "timestamp", ts, first);
             outBoolField(out, "visible", getFieldIntDef(feat, "visible", 1) != 0, first);
             outIntField(out, "groupId", getFieldIntDef(feat, "group_id", -1), first);
+            outStrField(out, "remark", getFieldStr(feat, "remark"), first);
             // attachments：优先 attachments 列 JSON（原样嵌入）；空且 photo_path 非空时
             // 回退生成单元素 attachments（name 取文件名、path=photo_path、time=timestamp）
             std::string atts = getFieldStr(feat, "attachments");
@@ -826,7 +1092,12 @@ static std::string readGeoPackage(const std::string &filePath) {
 
     out += ",\"measures\":[";
     {
+        // 分表三张 + 老库单表 measures 合并进同一 JSON 数组（firstElem 跨表共享，
+        // 逗号才不会多也不会少）；老工程不动库也能在新版 app 里完整读回。
         bool firstElem = true;
+        readSpatialLayer(ds, "measures_point", out, firstElem, "measures");
+        readSpatialLayer(ds, "measures_line", out, firstElem, "measures");
+        readSpatialLayer(ds, "measures_polygon", out, firstElem, "measures");
         readSpatialLayer(ds, "measures", out, firstElem, "measures");
     }
     out += "]";
@@ -865,6 +1136,8 @@ static std::string readGeoPackage(const std::string &filePath) {
     out += ",\"surveyPlots\":[";
     {
         bool firstElem = true;
+        readSpatialLayer(ds, "survey_point", out, firstElem, "survey_plots");
+        readSpatialLayer(ds, "survey_polygon", out, firstElem, "survey_plots");
         readSpatialLayer(ds, "survey_plots", out, firstElem, "survey_plots");
     }
     out += "]";
@@ -919,6 +1192,21 @@ Java_com_zys_mobilemap_project_GeoPackageWriter_nativeWriteGeoPackage(
     env->ReleaseStringUTFChars(projectJson, pj);
 
     return writeGeoPackage(fpStr, pjStr) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_zys_mobilemap_project_GeoPackageWriterKt_nativeRebuildSpatialIndex(
+        JNIEnv *env, jobject /*thiz*/, jstring filePath) {
+
+    if (filePath == nullptr) return JNI_FALSE;
+
+    const char *fp = env->GetStringUTFChars(filePath, nullptr);
+    if (fp == nullptr) return JNI_FALSE;
+    std::string fpStr(fp);
+    env->ReleaseStringUTFChars(filePath, fp);
+
+    return rebuildSpatialIndex(fpStr) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"

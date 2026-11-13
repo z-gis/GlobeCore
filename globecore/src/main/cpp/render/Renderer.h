@@ -440,13 +440,21 @@ private:
 
     // 3D 贴地定位标识通路：图标顶点 [pos3, uv2, color4]=9f，uMvp 传 viewProjRtc（顶点已在 CPU 端沿
     // 局部切平面基铺成贴地矩形并 double 减眼点转 float）→ 图标平行于地球表面、指真北，随相机俯仰
-    // 自然透视压扁（非正对屏幕的 billboard）。片元复用 kIconFragmentSrc。箭头/引线复用 globeColorProgram_。
+    // 自然透视压扁（非正对屏幕的 billboard）。片元复用 kIconFragmentSrc。箭头/引线/蓝点走 globeFlatColorProgram_。
     ShaderProgram globeFlatIconProgram_;
     GLint gfiPos_ = -1;
     GLint gfiTexCoord_ = -1;
     GLint gfiColor_ = -1;
     GLint gfiMvp_ = -1;
     GLint gfiTexture_ = -1;
+
+    // 3D 定位标识纯色通路（无光照）：顶点 [pos3, color4]=7f，uMvp 传 viewProjRtc，片元复用
+    // kColorFragmentSrc 直通。标识是 UI 叠加层，不当地表受光，故与 2D 同一颜色口径；占位瓦片仍用
+    // globeColorProgram_ 保留 Lambert + rim glow。
+    ShaderProgram globeFlatColorProgram_;
+    GLint gfcPos_ = -1;
+    GLint gfcColor_ = -1;
+    GLint gfcMvp_ = -1;
 
     GLuint vboGlobeMesh_ = 0;              // 3D 网格动态 VBO（Pass A 批量一次上传；Pass B 逐瓦片重传）
     std::vector<GlobeTile> globeTilesScratch_; // 可见叶瓦片 scratch（逐层复用，避免反复堆分配）
