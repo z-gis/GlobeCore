@@ -12,7 +12,7 @@
 门面层（`NativeMapView` 等）只做接口转发，相机、瓦片网格、取瓦片与缓存、矢量读取/三角剖分、
 OpenGL ES 2.0 绘制全部在 native 完成，并内联编译了 GDAL/OGR、PROJ、libcurl 全套第三方静态库能力。
 
-当前版本 **0.1.5.0**：版本号单一真源（仓库根 `VERSION` + 构建期派生构建 ID + 三宿主 `NativeVersion` 读取）、GeoPackage 工程库改造（测量/样地按几何类型分表、`photos` 与测量表加 `remark`、建表 `SPATIAL_INDEX=YES` 并自愈补建 rtree、零面积图层级四至退回 `NULL` 修 ArcMap 10.8 属性表首屏空白）、3D 定位标识改纯色无光照通路、鸿蒙触摸桥长按事件透传。上一版 0.1.4.0：GeoPackage 工程读写（`geopackage_io`，七表结构 + JSON 桥接 + 原子写 + SetFID 记录 id 持久化）、着色器精度修复（顶点阶段归一化法向/视线方向，修复真机 3D 光照无过渡问题）、瓦片缓存 MBTiles 单文件后端（含 `added_at` 入库时间列）；tag 后追加（未重新打版）：鸿蒙 HAR 构建补齐引擎源清单（修复 so 链接缺符号）、photos 表新增 `photo_data` BLOB（主照片随工程文件入库）、鸿蒙侧 GeoPackage NAPI 桥（`NativeGpkg`/`NativeTiles`）与共享引擎源 `geopackage_core`。
+当前版本 **0.1.6.0**：矢量几何编辑（GEOS 驱动的要素删除/按线分割面/面合并，首次几何写前整份自动备份、备份失败拒绝写）、KML 样式通道补全（LabelStyle/IconStyle 解析，scale=0 显式隐藏标注，内嵌 PNG 图标手写解码去重出图）、图层级元数据 `vectorLayerMeta`（几何类型/要素数/四至随读取链零额外开销返回，宿主缓存免冷启动重开文件）。上一版 0.1.5.0：版本号单一真源（仓库根 `VERSION` + 构建期派生构建 ID + 三宿主 `NativeVersion` 读取）、GeoPackage 工程库改造（测量/样地按几何类型分表、`photos` 与测量表加 `remark`、建表 `SPATIAL_INDEX=YES` 并自愈补建 rtree、零面积图层级四至退回 `NULL` 修 ArcMap 10.8 属性表首屏空白）、3D 定位标识改纯色无光照通路、鸿蒙触摸桥长按事件透传。再上一版 0.1.4.0：GeoPackage 工程读写（`geopackage_io`，七表结构 + JSON 桥接 + 原子写 + SetFID 记录 id 持久化）、着色器精度修复（顶点阶段归一化法向/视线方向，修复真机 3D 光照无过渡问题）、瓦片缓存 MBTiles 单文件后端（含 `added_at` 入库时间列）；tag 后追加（未重新打版）：鸿蒙 HAR 构建补齐引擎源清单（修复 so 链接缺符号）、photos 表新增 `photo_data` BLOB（主照片随工程文件入库）、鸿蒙侧 GeoPackage NAPI 桥（`NativeGpkg`/`NativeTiles`）与共享引擎源 `geopackage_core`。
 
 ## 它是干什么的
 
@@ -32,6 +32,8 @@ SDK**。
 | 矢量 | shp/kml/kmz/dwg/dxf 等 OGR 可打开格式**直读文件**→ 重投影 WGS84 → earcut 三角剖分；面填充/描边/线/点/图标 billboard/文字标注（字形图集，可复用系统 CJK 字体，零 APK 增量） | `addVectorLayer` / `VectorStyle` / `setFontPath` |
 | 大数据矢量 | 按屏幕范围增量重载（Swap-on-ready，重载期无空窗）、单次要素预算、加载中状态轮询、按级别隐藏、样式变更就地换层不闪图 | `updateVectorExtent` / `hasVectorLoading` / `setVectorMinLevel` / `setVectorLayerVisible` / `removeVectorLayer` |
 | 拾取与属性 | 单击命中 `[layerIndex, fid]`；回取要素 WGS84 几何用于选中高亮；屏幕点→经纬度（采集/测量加点）；范围过滤 + 字段白名单 + 几何简化读取、按 FID 全字段回取、属性 SQL 查询、要素计数、按 FID 写回源文件 | `pickVector` / `featureGeometry` / `screenToGeo` / `NativeVector` |
+| 几何编辑 | gdb/shp 源文件要素**删除 / 按线分割面 / 面合并**（GEOS 运算，WGS84 折线首末段自动延长贯穿；分割最大块留原 FID、合并保留指定 FID 与属性）；每个数据集进程内首次几何写前整份自动备份（gdb 整目录 / shp 文件族，固定名滚动留最新 1 份），备份失败拒绝写 | `NativeVector.deleteVectorFeature` / `splitPolygonByLine` / `mergeVectorFeatures` |
+| 图层元数据 | 读取链顺带返回图层级几何类型（采样归并）/全量要素数/全量 WGS84 四至，零额外 GDAL 打开，宿主写文档缓存免冷启动重开文件 | `NativeMapView.vectorLayerMeta` / `VectorLayerMeta` |
 | 业务叠加层 | 运行时内存几何层（点/线/面覆盖式推送）：测量、轨迹、拍照标识、样地等业务图形；瞬态高亮层可退出拾取竞争 | `addOverlayLayer` / `updateOverlay*` / `setOverlayNoPick` |
 | 定位标记 | 蓝点或自定义罗盘图标 + 方位角箭头，屏幕固定尺寸不随缩放，可由 1Hz 定位回调驱动 | `setLocationMarker` / `setLocationMarkerIcon` |
 | 坐标转换 | PROJ 任意 EPSG / PROJ 文本互转；`proj.db` 与格网改正数随模块分发（Android assets / 鸿蒙 rawfile），宿主一行初始化 | `NativeSrs.initProjData` / `convert` |
@@ -52,7 +54,7 @@ SDK**。
 ### 不包含
 
 - 不带业务 UI（图层树、底图切换面板、工具条等由宿主自绘；仓库内两端 demo 仅作调用示例）
-- 不内置地理编码、路径规划、POI 检索；几何编辑需宿主经叠加层自行驱动（库侧只到属性写回）
+- 不内置地理编码、路径规划、POI 检索；几何编辑仅到 gdb/shp 源文件的删除/分割/合并（0.1.6.0 起），运行时叠加层几何仍由宿主自行驱动
 - 不提供 iOS 产物，也不做服务端矢量切片（瓦片要么在线取、要么由本地栅格现切）
 - 不依赖、未链接、未衍生任何第三方地球渲染引擎源码（详见文末「许可与第三方声明」）
 
@@ -68,7 +70,7 @@ GlobeCore/
 │   └── src/main/cpp/
 │       ├── jniLibs/<abi>/           # 第三方预编译 .a（编译产物，不入仓，见「0 → 1 从零构建」）
 │       └── include/                 # 三方头（gdal/proj/curl/openssl/sqlite/zlib 由构建生成，不入仓）
-│                                    #   stb/ 与 earcut.cpp 为仓库自带 vendored 源，随仓提供
+│                                    #   stb/、earcut.cpp 与 geos/ 为仓库自带 vendored 源/头，随仓提供
 ├── globecore-android/               # 功能演示 App（MainActivity 菜单逐项体验，project 依赖库模块）
 ├── globecore-harmonyos/             # HarmonyOS NEXT 工程（DevEco Studio 打开；library HAR + entry 演示 HAP）
 │   └── library/src/main/cpp/        #   鸿蒙专属源（EGL/XComponent/NAPI）+ 经 GLOBECORE_ENGINE_ROOT 引用引擎源
@@ -91,19 +93,22 @@ Studio 才能编译通过：
 
 | 产物 | 位置 | 是否入仓 | 生成方式 |
 |---|---|---|---|
-| 第三方 `.a`（每 ABI 14 个） | `globecore/src/main/cpp/jniLibs/{x86_64,arm64-v8a}/` | ❌ | `build-all.sh` |
+| 第三方 `.a`（每 ABI 16 个） | `globecore/src/main/cpp/jniLibs/{x86_64,arm64-v8a}/` | ❌ | `build-all.sh`（GEOS 经 `build-geos.sh`） |
 | 三方头文件 | `globecore/src/main/cpp/include/{gdal,proj,curl,openssl,sqlite}`、`zlib.h`/`zconf.h` | ❌ | `build-all.sh`（install_headers，双平台共用） |
 | PROJ 运行期数据 | `globecore/src/main/assets/proj/`（proj.db 等） | ❌ | `build-all.sh`（install_proj_data） |
-| 鸿蒙第三方 `.a`（每 ABI 14 个） | `build-scripts/out/ohos/{arm64-v8a,x86_64}/` | ❌ | `build-all.sh --target ohos` |
+| 鸿蒙第三方 `.a`（每 ABI 16 个） | `build-scripts/out/ohos/{arm64-v8a,x86_64}/` | ❌ | `build-all.sh --target ohos` |
 | 鸿蒙 PROJ 运行期数据 | `globecore-harmonyos/library/src/main/resources/rawfile/proj/` | ❌ | 同上（install_proj_data 按平台落位） |
 
-native 构建需要每 ABI 14 个 `.a`（约 450MB/ABI，其中 libgdal.a 约 330MB），体积过大不随仓库分发：
+native 构建需要每 ABI 16 个 `.a`（约 580MB/ABI，其中 libgdal.a 约 330MB、libgeos.a 约 135MB），体积过大不随仓库分发：
 
 ```
 libgdal.a  libproj.a  libsqlite3.a  libkmlbase.a  libkmldom.a  libkmlengine.a
 libkmlxsd.a  libkmlconvenience.a  libkmlregionator.a  liburiparser.a
-libminizip.a  libexpat.a  libz.a  libcurl.a
+libminizip.a  libexpat.a  libz.a  libcurl.a  libgeos.a  libgeos_c.a
 ```
+
+> GEOS（3.12.2，供 GDAL 几何运算：分割/合并）由 `build-scripts/build-geos.sh` 产出，
+> 自带「已装即跳过」幂等闸；GDAL 以 `GDAL_USE_GEOS=ON` 重新配置链接。
 
 > ⚠️ `jniLibs/` 的 ABI 目录名必须与 `ANDROID_ABI` 完全一致。
 > `libcurl.a` 内部已静态打包 OpenSSL 1.1.1w + zlib，无需再单独链
@@ -112,7 +117,7 @@ libminizip.a  libexpat.a  libz.a  libcurl.a
 ### 路径 A：用 build-scripts 一键自行编译（推荐）
 
 > **注意**：预编译产物包（`globecore-prebuilt-libs-*.zip`）已停止随版本发布，请使用路径 B 自行编译。
-> 历史版本 v0.1.0.0 曾提供预编译包，但当前版本 0.1.5.0 的三方库可能有更新，建议重新编译以确保兼容性。
+> 历史版本 v0.1.0.0 曾提供预编译包，但当前版本 0.1.6.0 的三方库可能有更新，建议重新编译以确保兼容性。
 
 脚本位于 **`build-scripts/`**，在 **WSL2 / Linux** 下运行（Windows 直接跑不通）。一次执行即
 **同时产出 x86_64 与 arm64-v8a 两套共 28 个 `.a`**，并自动刷新 `include/` 三方头与
@@ -132,7 +137,7 @@ bash build-all.sh
 
 要点：
 - 无需手改 ABI / MAIN_DIR。脚本内置双 ABI 循环，按依赖顺序构建
-  （expat → minizip/zlib → uriparser → openssl → curl → boost 头 → libkml → sqlite3 → proj → gdal）。
+  （expat → minizip/zlib → uriparser → openssl → curl → boost 头 → libkml → sqlite3 → proj → geos → gdal）。
 - **WSL 下若脚本在 Windows 挂载盘（`/mnt/<盘>`，9p/drvfs）**：NDK/cmake 解压出的符号链接与可执行位
   无法保留，脚本会自动把构建工作区重定向到原生目录 `~/android-jni-build`（ext4），产物仍按仓库路径
   落回挂载盘上的 `jniLibs/`、`include/`、`assets/proj/`。
@@ -159,6 +164,7 @@ bash build-all.sh
 | uriparser | 0.9.8 | liburiparser.a |
 | openssl | 1.1.1w | 并入 libcurl.a |
 | curl | 8.4.0 | libcurl.a |
+| geos | 3.12.2 | libgeos.a + libgeos_c.a（GDAL_USE_GEOS=ON） |
 | boost | （仅头文件） | libkml 编译依赖 |
 
 ## 构建 AAR
@@ -203,7 +209,7 @@ android {
     }
 }
 dependencies {
-    implementation("com.zys:globecore:0.1.5.0")   // 自动下载；传递依赖（androidx core-ktx）随之带入
+    implementation("com.zys:globecore:0.1.6.0")   // 自动下载；传递依赖（androidx core-ktx）随之带入
 }
 ```
 
@@ -390,14 +396,14 @@ HarmonyOS NEXT（API 12 / 5.0.0，纯血鸿蒙，无 AOSP 兼容层）下引擎�
 
 ### 集成三步曲（对齐 Android 侧口径）
 
-**第一步：引入 HAR** —— 包名 **`@zys/globecore`**。ohpm 仓当前发布到 0.1.4（0.1.5 尚未发布，发版是手工动作），本地开发期宿主 `oh-package.json5` 按产物 `file:` 引用：
+**第一步：引入 HAR** —— 包名 **`@zys/globecore`**。ohpm 仓当前发布到 0.1.4（0.1.6 尚未发布，发版是手工动作），本地开发期宿主 `oh-package.json5` 按产物 `file:` 引用：
 
 ```json5
 // oh-package.json5（本地开发口径，调查宝两端即此写法）
 {
   "dependencies": {
-    "@zys/globecore": "file:../../GlobeCore/globecore-harmonyos/library/build/default/outputs/default/@zys-globecore-0.1.5.har"
-    //"@zys/globecore": "0.1.5"   // ohpm 发布后改回按版本引用
+    "@zys/globecore": "file:../../GlobeCore/globecore-harmonyos/library/build/default/outputs/default/@zys-globecore-0.1.6.har"
+    //"@zys/globecore": "0.1.6"   // ohpm 发布后改回按版本引用
   }
 }
 ```
@@ -511,9 +517,9 @@ cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build b
 
 ### 版本号与构建 ID（单一真源）
 
-- **版本唯一真源**：仓库根 `VERSION` 文件（当前 `0.1.5.0`，单行）。发版只改这一行——
+- **版本唯一真源**：仓库根 `VERSION` 文件（当前 `0.1.6.0`，单行）。发版只改这一行——
   Maven 坐标与 AAR 文件名（`globecore/build.gradle.kts` 读取它）、native 侧版本与构建 ID 全部同源。
-  鸿蒙 `oh-package.json5` 由 hvigor 静态读取、无法引用文件，故沿用三段 semver（`0.1.5`）；
+  鸿蒙 `oh-package.json5` 由 hvigor 静态读取、无法引用文件，故沿用三段 semver（`0.1.6`）；
   CMake 配置期对账两者前三段，不一致直接告警。
 - **构建 ID**：`<版本>+g<git 短提交>`，相关源码有未提交改动时追加 `-dirty`，
   构建环境无 git 时为 `+nogit`。由 `cmake/GlobeCoreVersion.cmake` 在**构建期**（非配置期）生成
@@ -529,7 +535,22 @@ cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build b
 - **历史口径变更**：0.1.4.0 及以前由源码里手工维护 `#define GLOBECORE_BUILD_ID "v0.1.4-日期-序号"`，
   每次重建手改一行；现已废弃，改码即自动变 ID。
 
-- **0.1.5.0（当前发布）**：四组改动——
+- **0.1.6.0（当前发布）**：四组改动——
+  ① **矢量几何编辑**：`gcbridge::deleteVectorFeature` / `splitPolygonByLine` / `mergeVectorFeatures`
+  三接口（JNI/NAPI 双桥 + Kotlin/ArkTS `NativeVector` 门面），GEOS 3.12.2 经 `GDAL_USE_GEOS=ON`
+  静态链入（`build-scripts/build-geos.sh` 产出 libgeos.a/libgeos_c.a，GEOS 头随仓 vendored）；
+  分割按 WGS84 折线切面（首末段自动延长贯穿，最大块留原 FID）、合并保留指定 FID 与属性；
+  **每个数据集进程生命周期内首次几何写前整份自动备份**（gdb 整目录 / shp 文件族，
+  `<基名>.<路径哈希8位>.bak` 固定名滚动留最新 1 份），备份失败拒绝写；
+  ② **KML 样式通道补全**：`KmlStyle` 解析 LabelStyle（color/scale，scale=0 → 显式隐藏标注，
+  GIS 导出「面不注记」口径）与 IconStyle（href/scale/hotSpot），hasFill/hasLine/hasLabel/hasIcon
+  按通道标记，未定义通道沿用整层默认；内嵌 PNG 图标经新增 `util/PngDecode`（纯 zlib inflate，
+  8-bit 非隔行全色型 + tRNS；GDAL 静态构建无 PNG 驱动）解码、按 href 去重，解码失败回退宿主默认图标；
+  ③ **图层级元数据**：`NativeMapView.vectorLayerMeta` 返回 `VectorLayerMeta`（几何类型按已加载要素
+  采样归并、全量要素数、全量 WGS84 四至），取自读取链零额外 GDAL 打开，供宿主写文档缓存免冷启动重开文件；
+  ④ 要素读取链接受标注字段覆盖与图标索引表（宿主指定标注字段、KML 图标按源 href 出图）。
+  三方库新增 GEOS，其余版本未变更。
+- **0.1.5.0**：四组改动——
   ① **版本单一真源**：仓库根 `VERSION` 为唯一手写点，`cmake/GlobeCoreVersion.cmake` 构建期生成 `globecore_version.h`
   注入 `core/Version.cpp`，三宿主各出 `NativeVersion`（Kotlin / ArkTS / 桌面）读 `engineVersion()`/`engineBuildId()`；
   AAR 文件名与 Maven 坐标、HAR `oh-package.json5` 版本同源，废弃源码里手工维护的 `GLOBECORE_BUILD_ID`；
@@ -585,4 +606,5 @@ cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build b
 | minizip | (zlib 附带) | zlib |
 | OpenSSL | 1.1.1w | Apache-style 2.0（并入 libcurl.a） |
 | libcurl | 8.4.0 | curl |
+| GEOS | 3.12.2 | LGPL-2.1 |
 | boost（仅头文件，libkml 依赖） | — | BSL-1.0 |
