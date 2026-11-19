@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -9,6 +10,7 @@
 #include "gdal/cpl_vsi.h"
 
 #include "util/Log.h"
+#include "util/PngDecode.h"
 
 namespace globecore {
 namespace {
@@ -138,8 +140,8 @@ bool firstColorOfSubTag(const std::string &block, const std::string &subTag, flo
     return false;
 }
 
-/// 读 KML/KMZ 全文（.kml 直读；.kmz 经 /vsizip 取包内首个 .kml）。
-bool readKmlText(const std::string &path, std::string &out) {
+/// 读 KML/KMZ 全文（.kml 直读；.kmz 经 /vsizip 取包内首个 .kml）。resolvedTarget 输出实际读取路径（图标相对定位用）。
+bool readKmlText(const std::string &path, std::string &out, std::string *resolvedTarget = nullptr) {
     std::string target = path;
     if (path.size() >= 4 && toLower(path.substr(path.size() - 4)) == ".kmz") {
         const std::string zip = "/vsizip/" + path;
@@ -161,6 +163,7 @@ bool readKmlText(const std::string &path, std::string &out) {
     while ((n = VSIFReadL(buf, 1, sizeof(buf), f)) > 0)
         out.append(buf, n);
     VSIFCloseL(f);
+    if (resolvedTarget != nullptr) *resolvedTarget = target;
     return !out.empty();
 }
 
@@ -212,10 +215,11 @@ std::string coordSig(const std::string &coords) {
 
 } // namespace
 
-KmlStyleIndex parseKmlStyleMap(const std::string &path) {
+KmlStyleIndex parseKmlStyleMap(const std::string &path, std::vector<KmlIconBitmap> *icons) {
     KmlStyleIndex idx;
     std::string doc;
-    if (!readKmlText(path, doc)) {
+    std::string kmlTarget;
+    if (!readKmlText(path, doc, &kmlTarget)) {
         LOGW("[KmlStyle] 读取 KML 文本失败，逐要素配色跳过: %s", path.c_str());
         return idx;
     }
@@ -232,7 +236,48 @@ KmlStyleIndex parseKmlStyleMap(const std::string &path) {
             KmlStyleColors c;
             c.hasFill = firstColorOfSubTag(block, "PolyStyle", c.fill);
             c.hasLine = firstColorOfSubTag(block, "LineStyle", c.line);
-            if (c.hasFill || c.hasLine) styles[id] = c;
+            // LabelStyle 原设置：color/scale；scale=0 → 显式隐藏标注（GIS 导出常见「面不注记」口径）
+            size_t lpos = 0;
+            std::string lblk;
+            if (extractInner(block, "LabelStyle", lpos, lblk)) {
+                c.hasLabel = true;
+                std::string inner;
+                size_t cp = 0;
+                if (extractInner(lblk, "color", cp, inner)) parseKmlColor(inner, c.labelColor);
+                cp = 0;
+                if (extractInner(lblk, "scale", cp, inner)) {
+                    const double sc = strtod(trim(inner).c_str(), nullptr);
+                    c.labelScale = static_cast<float>(sc);
+                    c.labelHidden = (sc == 0.0);
+                }
+            }
+            // IconStyle 原设置：Icon/href、scale、hotSpot（x/y 属性 + xunits/yunits，缺省 fraction 居中）
+            size_t ipos = 0;
+            std::string iblk;
+            if (extractInner(block, "IconStyle", ipos, iblk)) {
+                size_t hp = 0;
+                std::string inner;
+                if (extractInner(iblk, "href", hp, inner)) {
+                    c.iconHref = trim(inner);
+                    c.hasIcon = !c.iconHref.empty();
+                }
+                hp = 0;
+                if (extractInner(iblk, "scale", hp, inner))
+                    c.iconScale = static_cast<float>(strtod(trim(inner).c_str(), nullptr));
+                hp = 0;
+                std::string hsOpen;
+                if (extractInner(iblk, "hotSpot", hp, inner, &hsOpen)) {
+                    const std::string xs = getAttr(hsOpen, "x");
+                    const std::string ys = getAttr(hsOpen, "y");
+                    if (!xs.empty()) c.hotX = static_cast<float>(strtod(xs.c_str(), nullptr));
+                    if (!ys.empty()) c.hotY = static_cast<float>(strtod(ys.c_str(), nullptr));
+                    const std::string xu = toLower(getAttr(hsOpen, "xunits"));
+                    const std::string yu = toLower(getAttr(hsOpen, "yunits"));
+                    // pixels 需图标原始宽高换算，解析期未知，原样携带到渲染期；insetPixels 罕见，按 pixels 同路
+                    c.hotUnits = (xu == "pixels" || xu == "insetpixels" || yu == "pixels" || yu == "insetpixels") ? 1 : 0;
+                }
+            }
+            if (c.hasFill || c.hasLine || c.hasLabel || c.hasIcon) styles[id] = c;
         }
     }
     {
@@ -310,18 +355,61 @@ KmlStyleIndex parseKmlStyleMap(const std::string &path) {
                 const std::string id = localStyleId(suRaw);
                 if (!id.empty()) c = resolve(id);
             }
-            // 主路径：非空 name 且确有 Poly/Line 色才入 byName（同名首个生效）
+            // 主路径：非空 name 且确有 Poly/Line/Label 通道才入 byName（同名首个生效）
             std::string nameRaw;
             size_t np = 0;
             if (extractInner(pm, "name", np, nameRaw)) {
                 const std::string name = trim(unescapeXml(nameRaw));
-                if (!name.empty() && (c.hasFill || c.hasLine) &&
+                if (!name.empty() && (c.hasFill || c.hasLine || c.hasLabel || c.hasIcon) &&
                     idx.byName.find(name) == idx.byName.end()) {
                     idx.byName[name] = c;
                 }
             }
             // 兜底：登记该 Placemark 每个子几何的首点坐标签名 → 颜色（对 GDAL 拆分/顺序/过滤免疫）
             addGeomSig(pm, c);
+        }
+    }
+
+    // 3) 图标解码（可选输出）：样式引用的本地 href 去重 → VSI 读字节 → zlib PNG 解码。
+    //    相对定位基准 = 实际读取的 KML 所在目录（.kml 同级目录；.kmz 为 /vsizip/包/ 内 kml 同级）。
+    if (icons != nullptr) {
+        std::string base = kmlTarget;
+        const size_t slash = base.find_last_of('/');
+        base = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
+        std::map<std::string, bool> seen;
+        for (const auto &kv : styles) {
+            const KmlStyleColors &c = kv.second;
+            if (!c.hasIcon || c.iconHref.empty()) continue;
+            if (seen.count(c.iconHref)) continue;
+            seen[c.iconHref] = true;
+            const std::string &href = c.iconHref;
+            if (href.compare(0, 7, "http://") == 0 || href.compare(0, 8, "https://") == 0) continue; // 远程图标不拉取
+            const std::string target = href[0] == '/' ? href : base + href;
+            VSILFILE *f = VSIFOpenL(target.c_str(), "rb");
+            if (f == nullptr) {
+                LOGW("[KmlStyle] 图标打不开，回退宿主默认: %s", target.c_str());
+                continue;
+            }
+            std::vector<uint8_t> bytes;
+            char buf[65536];
+            size_t n;
+            while ((n = VSIFReadL(buf, 1, sizeof(buf), f)) > 0) {
+                bytes.insert(bytes.end(), buf, buf + n);
+                if (bytes.size() > 4u * 1024 * 1024) break; // 图标尺寸上限护栏
+            }
+            VSIFCloseL(f);
+            PngImage img;
+            if (!decodePng(bytes.data(), bytes.size(), img)) {
+                LOGW("[KmlStyle] 图标 PNG 解码失败，回退宿主默认: %s", target.c_str());
+                continue;
+            }
+            KmlIconBitmap bmp;
+            bmp.href = href;
+            bmp.w = img.w;
+            bmp.h = img.h;
+            bmp.rgba = std::move(img.rgba);
+            LOGI("[KmlStyle] 图标解码 %dx%d href=%s", bmp.w, bmp.h, href.c_str());
+            icons->push_back(std::move(bmp));
         }
     }
 

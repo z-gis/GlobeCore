@@ -3,6 +3,7 @@
 
 #include <GLES2/gl2.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -31,8 +32,10 @@ namespace globecore {
  * 下一帧起据 [geom] 重传，延续崩溃修复口径）。
  */
 struct VectorLayer {
-    /// 矢量源文件路径（shp/kml/kmz/dwg/dxf 等，GDAL/OGR 可打开的格式）
+    /// 矢量源数据集路径（shp/kml/kmz/dwg/dxf/gdb 等，GDAL/OGR 可打开的格式）
     std::string sourcePath;
+    /// 多图层数据集中的指定子图层名；空串保持遍历全部子图层的旧行为
+    std::string sourceLayerName;
     /// 渲染样式（填充/描边/线/点颜色与线宽）
     VectorStyle style;
     /// 图层可见性（对齐 参考实现 Layer.isEnabled）：false 时 Renderer 整层跳过绘制。默认 true。
@@ -41,6 +44,11 @@ struct VectorLayer {
     /// 相机显示级别 < 该值时整层隐藏（不绘制/不上传/不可拾取/不计入加载提示），避免小级别下
     /// 大范围无意义的读取与零散显示。≤0 为不限（默认；内存叠加层恒为不限）。
     int minDisplayLevel = 0;
+
+    /// 压盖序（顺序方案A）：宿主经 setVectorLayerOrder 下发 doc 数组位置；默认由 GlobeEngine 在
+    /// push_back 时置为物理加入序 → 未下发 order 的宿主（entry_pc 接入前）逐帧行为与现状一致。
+    /// 容器不物理重排：index 稳定、墓碑与 key→index 映射不受影响；排序只发生在遍历快照上。
+    int drawOrder = 0;
 
     /// 是否为动态叠加层（内存数据源，由宿主经 GlobeEngine::updateOverlay* 推送 WGS84 几何）；
     /// 区别于读文件的矢量层。叠加层与文件矢量层同列于 vectorLayers_，复用同一套绘制/拾取通路。
@@ -90,6 +98,17 @@ struct VectorLayer {
     int iconW = 0;
     int iconH = 0;
     Texture iconTex;         // 图标 GL 纹理（仅 GL 线程）；上下文重建后 abandon，据 iconRgba 重传
+    // KML 图标图集（GL 线程懒建，resetVectorUpload 清空重建）：entry0=宿主图标（iconRgba 非空时），
+    // 其后按 geom.icons 顺序。每格含 1px 边缘复制 padding（防 LINEAR 采样串色），uv 指向内矩形。
+    // iconTex 上传的即本图集；无 KML 图标且无宿主图标时恒空。
+    struct IconAtlasEntry {
+        float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+        int w = 0, h = 0; // 原始位图宽高（hotSpot pixels 换算用）
+    };
+    std::vector<uint8_t> iconAtlasRgba;
+    int iconAtlasW = 0;
+    int iconAtlasH = 0;
+    std::vector<IconAtlasEntry> iconAtlasEntries;
     // 图标静态 VBO（仅 GL 线程，首帧懒建）：每点 6 顶点 [cx,cy,mx,my,u,v,r,g,b,a]，中心为相对图层原点
     // 坐标、(mx,my) 为角点属性∈[-1,1]，不随相机变化 → 零逐帧重建；几何重载/上下文重建时清零触发重建。
     GLuint iconVbo = 0;
@@ -145,10 +164,11 @@ struct VectorLayer {
 
     VectorLayer(std::string path, VectorStyle style_,
                 bool hasExtent = false, double minLon = 0.0, double minLat = 0.0,
-                double maxLon = 0.0, double maxLat = 0.0, int maxFeatures = 0)
-        : sourcePath(std::move(path)), style(style_) {
+                double maxLon = 0.0, double maxLat = 0.0, int maxFeatures = 0,
+                std::string layerName = std::string())
+        : sourcePath(std::move(path)), sourceLayerName(std::move(layerName)), style(style_) {
         loader = std::make_unique<VectorLoader>(sourcePath, style, hasExtent, minLon, minLat,
-                                                maxLon, maxLat, maxFeatures);
+                                                maxLon, maxLat, maxFeatures, sourceLayerName);
     }
 
     /// 动态叠加层构造（内存数据源）：建内存模式 loader（不读文件、不起后台线程），isOverlay=true。
@@ -167,6 +187,31 @@ struct VectorLayer {
 /// 勿用 floor(zoom())：其含视口高/fov 偏移、比显示级别高约 3~4 级，会使门控看似失效）。
 inline bool vectorLayerShown(const VectorLayer &vl, int camLevel) {
     return vl.visible && (vl.minDisplayLevel <= 0 || camLevel >= vl.minDisplayLevel);
+}
+
+/// 矢量层绘制序快照（B1-b）：文件层在下、叠加层恒置顶；同组内按 drawOrder 升序、再按物理 index
+/// 稳定升序（叠加层之间保持现有相对序）。返回物理 index 列表，容器本身不重排。
+/// 调用方须已持 layersMtx_（drawFrame 整帧持锁；CPU 拾取接口自身持锁），故快照与遍历间无结构变化。
+/// 不引入跨线程排序缓存：层数少，每 pass O(n log n) 可忽略，缓存反而新增失效状态与线程边界。
+inline std::vector<int> vectorDrawOrder(const std::vector<std::unique_ptr<VectorLayer>> &layers) {
+    std::vector<int> order(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) order[i] = static_cast<int>(i);
+    std::sort(order.begin(), order.end(), [&layers](int a, int b) {
+        const VectorLayer &la = *layers[static_cast<size_t>(a)];
+        const VectorLayer &lb = *layers[static_cast<size_t>(b)];
+        if (la.isOverlay != lb.isOverlay) return !la.isOverlay; // 文件层先画（在下）
+        if (la.drawOrder != lb.drawOrder) return la.drawOrder < lb.drawOrder;
+        return a < b;
+    });
+    return order;
+}
+
+/// 拾取序 = 绘制序逆序（顶先拾取）。GPU 拾取 pass 仍按绘制序升序画（后绘覆盖前绘=顶命中），
+/// CPU 距离回退与 3D 拾取用本逆序逐层判定、首命中即返回。
+inline std::vector<int> vectorPickOrder(const std::vector<std::unique_ptr<VectorLayer>> &layers) {
+    std::vector<int> order = vectorDrawOrder(layers);
+    std::reverse(order.begin(), order.end());
+    return order;
 }
 
 } // namespace globecore

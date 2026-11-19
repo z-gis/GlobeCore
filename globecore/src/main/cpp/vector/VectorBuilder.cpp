@@ -62,6 +62,7 @@ struct GeoShard {
     std::vector<float> lineVerts;
     std::vector<std::pair<int, int>> lineRanges;
     std::vector<float> pointCoords;
+    std::vector<PointIcon> pointIcons; // 仅 hasIcons 层填充，与 pointCoords 点对齐
     // 逐顶点高程并行数组（仅 hasElev 时填充，与各顶点组顶点对齐；否则保持空）
     std::vector<float> fillAlt, fillMode;
     std::vector<float> outlineAlt, outlineMode;
@@ -86,9 +87,10 @@ struct FeatureBaker {
     double originWy;
     const VectorStyle &s;
     bool hasElev; // 本层是否含逐要素高程（决定是否为各顶点组额外烘焙 alt/mode）
+    bool hasIcons; // 本层是否含 KML 图标（决定是否为点要素烘焙逐点图标参数）
 
-    FeatureBaker(double ox, double oy, const VectorStyle &st, bool elev)
-        : originWx(ox), originWy(oy), s(st), hasElev(elev) {}
+    FeatureBaker(double ox, double oy, const VectorStyle &st, bool elev, bool icons = false)
+        : originWx(ox), originWy(oy), s(st), hasElev(elev), hasIcons(icons) {}
 
     // 经纬度 → 相对原点世界坐标（double 精度，供 earcut 与顶点烘焙）
     void relD(double lon, double lat, double &rx, double &ry) const {
@@ -224,19 +226,54 @@ struct FeatureBaker {
         if (pcnt >= 2) pp.ranges.emplace_back(start, pcnt);
     }
 
-    // 构建要素标注锚点（仅 f.label 非空时）：点要素取点位置，线/面取顶点均值质心
-    // （对齐原主界面 centroidOfFlat：经纬度均值后再投影），转为相对原点世界坐标。
+    // 构建要素标注锚点（仅 f.label 非空时）：点要素取点位置，面取顶点均值质心
+    // （对齐原主界面 centroidOfFlat：经纬度均值后再投影），线取最长部件的弧长中点
+    // （标注落在线中段：顶点均值会被密集端/多线短首段拉偏到线头），转为相对原点世界坐标。
     void addLabel(const VectorFeatureData &f, GeoShard &out) const {
         if (f.label.empty()) return;
         double aLon = 0.0, aLat = 0.0;
         if (f.type == VectorGeomType::Point) {
             aLon = f.lon;
             aLat = f.lat;
+        } else if (f.type == VectorGeomType::Line) {
+            // 最长部件：多线标注跟主线走，不落短首段
+            const std::vector<double> *best = nullptr;
+            double bestLen = 0.0;
+            for (const auto &part : f.parts) {
+                double len = 0.0;
+                for (size_t i = 0; i + 3 < part.size(); i += 2) {
+                    const double dx = part[i + 2] - part[i];
+                    const double dy = part[i + 3] - part[i + 1];
+                    len += std::sqrt(dx * dx + dy * dy);
+                }
+                if (best == nullptr || len > bestLen) {
+                    bestLen = len;
+                    best = &part;
+                }
+            }
+            if (best == nullptr || best->size() < 2) return;
+            aLon = (*best)[0];
+            aLat = (*best)[1];
+            // 逐段走到半弧长处、段内线性插值（中点必落在线上；经纬度直接量长，局部尺度畸变可忽略）
+            double acc = 0.0;
+            const double half = bestLen * 0.5;
+            for (size_t i = 0; i + 3 < best->size(); i += 2) {
+                const double dx = (*best)[i + 2] - (*best)[i];
+                const double dy = (*best)[i + 3] - (*best)[i + 1];
+                const double seg = std::sqrt(dx * dx + dy * dy);
+                if (seg > 0.0 && acc + seg >= half) {
+                    const double t = (half - acc) / seg;
+                    aLon = (*best)[i] + dx * t;
+                    aLat = (*best)[i + 1] + dy * t;
+                    break;
+                }
+                acc += seg;
+                aLon = (*best)[i + 2];
+                aLat = (*best)[i + 3];
+            }
         } else {
-            const std::vector<double> *ring = nullptr;
-            if (f.type == VectorGeomType::Polygon) ring = &f.outer;
-            else if (!f.parts.empty()) ring = &f.parts.front();
-            if (ring == nullptr || ring->size() < 2) return;
+            const std::vector<double> *ring = &f.outer;
+            if (ring->size() < 2) return;
             double sumLon = 0.0, sumLat = 0.0;
             int cnt = 0;
             for (size_t i = 0; i + 1 < ring->size(); i += 2) {
@@ -257,6 +294,12 @@ struct FeatureBaker {
         li.outline = s.labelOutline;
         li.outlineColor[0] = s.labelOutlineR; li.outlineColor[1] = s.labelOutlineG;
         li.outlineColor[2] = s.labelOutlineB; li.outlineColor[3] = s.labelOutlineA;
+        // KML LabelStyle 原设置：命中即按源文件文字色、字号=整层缩放×源文件 scale
+        // （KML 标注设置不在图层/要素弹窗开放，无整层显式值；文档单要素覆盖仍在下方最优先）
+        if (f.style.hasLabelStyle) {
+            for (int ci = 0; ci < 4; ++ci) li.color[ci] = f.style.labelColor[ci];
+            li.size = s.labelSize * f.style.labelScale;
+        }
         const auto lit = s.featureOverrides.find(f.fid);
         if (lit != s.featureOverrides.end()) {
             const FeatureStyleOverride &ov = lit->second;
@@ -356,6 +399,17 @@ struct FeatureBaker {
             if (hasElev) {
                 out.pointAlt.push_back(featElev ? static_cast<float>(f.alt) : 0.0f);
                 out.pointMode.push_back(fmode);
+            }
+            if (hasIcons) {
+                PointIcon pi;
+                if (f.style.hasIcon && f.style.iconIndex >= 0) {
+                    pi.index = f.style.iconIndex;
+                    pi.scale = f.style.iconScale;
+                    pi.hotX = f.style.hotX;
+                    pi.hotY = f.style.hotY;
+                    pi.hotUnits = f.style.hotUnits;
+                }
+                out.pointIcons.push_back(pi);
             }
             PickPrimitive pp;
             pp.fid = f.fid;
@@ -573,6 +627,7 @@ void mergeShards(VectorGeometry &g, std::vector<GeoShard> &shards) {
         linOff += static_cast<int>(sh.lineVerts.size() / kLineFloatsPerVertex);
 
         g.pointCoords.insert(g.pointCoords.end(), sh.pointCoords.begin(), sh.pointCoords.end());
+        g.pointIcons.insert(g.pointIcons.end(), sh.pointIcons.begin(), sh.pointIcons.end());
         g.pointAlt.insert(g.pointAlt.end(), sh.pointAlt.begin(), sh.pointAlt.end());
         g.pointMode.insert(g.pointMode.end(), sh.pointMode.begin(), sh.pointMode.end());
         g.extrudeVerts.insert(g.extrudeVerts.end(), sh.extrudeVerts.begin(), sh.extrudeVerts.end());
@@ -662,18 +717,46 @@ VectorGeometry buildGeometry(const VectorReadResult &r, const VectorStyle &s,
     }
     MercatorProjection::lonLatToWorld(cLon, cLat, g.originWx, g.originWy);
 
-    const FeatureBaker baker(g.originWx, g.originWy, s, r.hasElevation);
+    const FeatureBaker baker(g.originWx, g.originWy, s, r.hasElevation, !r.icons.empty());
+    g.icons = r.icons;
 
     // 估算源顶点量（坐标对）决定是否并行，并据其推算期望线程数。
+    // 顺手归并几何类型掩码 → 图层级元数据在此直填，零额外 GDAL 打开。
     size_t estVerts = 0;
+    int typeMask = 0;
     for (const auto &f : r.features) {
-        if (f.type == VectorGeomType::Point) estVerts += 1;
-        else if (f.type == VectorGeomType::Line) {
+        if (f.type == VectorGeomType::Point) {
+            estVerts += 1;
+            typeMask |= 1;
+        } else if (f.type == VectorGeomType::Line) {
+            typeMask |= 2;
             for (const auto &p : f.parts) estVerts += p.size() / 2;
         } else {
+            typeMask |= 4;
             estVerts += f.outer.size() / 2;
             for (const auto &h : f.holes) estVerts += h.size() / 2;
         }
+    }
+    // 元数据为「数据全量」口径：读结果已区分全量值与本次加载子集（屏幕过滤/截断），
+    // 未知项留默认（featureCount=-1 / hasExtent=false），宿主据此判可缓存性，不以子集冒充全量。
+    g.metaReady = true;
+    // 几何类型：声明值权威（整层口径）；未声明时全量加载可用采样值，屏幕过滤子集只在采样已见
+    // 多种几何时报混合，单一几何一律报未知（不以子集冒充整层）。
+    const int sampled = typeMask == 1 ? 1 : typeMask == 2 ? 2 : typeMask == 4 ? 3 : (typeMask != 0 ? 4 : 0);
+    if (r.declaredGeomType >= 1 && r.declaredGeomType <= 4) {
+        g.geomType = r.declaredGeomType;
+    } else if (r.fullLoad) {
+        g.geomType = sampled;
+    } else {
+        g.geomType = (typeMask != 0 && (typeMask & (typeMask - 1)) != 0) ? 4 : 0;
+    }
+    g.featureCount = r.totalFeaturesKnown ? static_cast<int64_t>(r.totalFeatures) : -1;
+    if (r.hasFullExtent) {
+        g.hasExtent = true;
+        g.extent[0] = r.fullMinLon;
+        g.extent[1] = r.fullMinLat;
+        g.extent[2] = r.fullMaxLon;
+        g.extent[3] = r.fullMaxLat;
     }
 
     const bool wantParallel = (N >= kParallelMinFeatures && estVerts >= kParallelMinVerts);

@@ -39,6 +39,11 @@ add_library(proj STATIC IMPORTED)
 set_target_properties(proj PROPERTIES IMPORTED_LOCATION ${JNILIBS_DIR}/libproj.a)
 add_library(gdal STATIC IMPORTED)
 set_target_properties(gdal PROPERTIES IMPORTED_LOCATION ${JNILIBS_DIR}/libgdal.a)
+# GEOS：GDAL 几何运算（分割/合并）；geos_c 是 C API 壳，实体在 geos（C++ 核心），顺序不可换
+add_library(geos_c STATIC IMPORTED)
+set_target_properties(geos_c PROPERTIES IMPORTED_LOCATION ${JNILIBS_DIR}/libgeos_c.a)
+add_library(geos STATIC IMPORTED)
+set_target_properties(geos PROPERTIES IMPORTED_LOCATION ${JNILIBS_DIR}/libgeos.a)
 add_library(kmlbase STATIC IMPORTED)
 set_target_properties(kmlbase PROPERTIES IMPORTED_LOCATION ${JNILIBS_DIR}/libkmlbase.a)
 add_library(kmldom STATIC IMPORTED)
@@ -110,6 +115,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         vector/MapboxStyle.cpp
         # 轻量 JSON 解析器（无外部依赖，递归下降，供 MapboxStyle 解析样式 JSON）
         util/JsonParser.cpp
+        # PNG 解码（zlib inflate，8bit 非隔行）：GDAL 静态库无 PNG 驱动，KML IconStyle 图标用
+        util/PngDecode.cpp
         # native 栅格瓦片渲染器（栅格下沉：GDAL 重投影按墨卡托瓦片四至即时生成 PNG，供 TileLoader 消费）
         raster/RasterRenderer.cpp
         # OpenGL ES 渲染器、着色器、纹理与图片解码（对应 参考实现 渲染核心）
@@ -146,6 +153,8 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         android
         curl
         gdal
+        geos_c
+        geos
         proj
         sqlite
         kmlengine

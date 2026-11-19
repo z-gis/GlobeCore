@@ -455,7 +455,8 @@ Java_com_zys_globecore_NativeLib_nativeAddVectorLayer(JNIEnv *env, jobject /*thi
                                                          jstring featureStyleOverride,
                                                          jintArray iconArgb, jint iconW, jint iconH,
                                                          jboolean hasExtent, jdouble minLon, jdouble minLat,
-                                                         jdouble maxLon, jdouble maxLat, jint maxFeatures) {
+                                                         jdouble maxLon, jdouble maxLat, jint maxFeatures,
+                                                         jstring layerName) {
     if (handle == 0 || path == nullptr) return -1;
     const char *pathUtf = env->GetStringUTFChars(path, nullptr);
     if (pathUtf == nullptr) return -1;
@@ -511,10 +512,18 @@ Java_com_zys_globecore_NativeLib_nativeAddVectorLayer(JNIEnv *env, jobject /*thi
         }
     }
 
+    std::string layerNameStr;
+    if (layerName != nullptr) {
+        const char *layerNameUtf = env->GetStringUTFChars(layerName, nullptr);
+        if (layerNameUtf != nullptr) {
+            layerNameStr = layerNameUtf;
+            env->ReleaseStringUTFChars(layerName, layerNameUtf);
+        }
+    }
     const jint index = toGlobeEngine(handle)->addVectorLayer(std::string(pathUtf), style,
                                                              std::move(iconRgba), iconW, iconH,
                                                              hasExtent == JNI_TRUE, minLon, minLat,
-                                                             maxLon, maxLat, maxFeatures);
+                                                             maxLon, maxLat, maxFeatures, layerNameStr);
     env->ReleaseStringUTFChars(path, pathUtf);
     return index;
 }
@@ -554,6 +563,33 @@ Java_com_zys_globecore_NativeLib_nativeSetVectorMinLevel(JNIEnv * /*env*/, jobje
                                                             jint index, jint minLevel) {
     if (handle == 0) return;
     toGlobeEngine(handle)->setVectorMinLevel(index, minLevel);
+}
+
+// 设置矢量层压盖序（顺序方案A：宿主 doc 数组位置下发，容器不物理重排 → index 稳定）。
+// 全部矢量绘制/拾取 pass 按 (isOverlay, drawOrder, index) 排序遍历；叠加层恒置顶。越界忽略、值未变不重绘。
+JNIEXPORT void JNICALL
+Java_com_zys_globecore_NativeLib_nativeSetVectorLayerOrder(JNIEnv * /*env*/, jobject /*thiz*/, jlong handle,
+                                                              jint index, jint order) {
+    if (handle == 0) return;
+    toGlobeEngine(handle)->setVectorLayerOrder(index, order);
+}
+
+// 图层级元数据（B1-a，零额外 GDAL 打开）：就绪返回 double[7]
+// [geomType, featureCount, hasExtent, minLon, minLat, maxLon, maxLat]（整数值以 double 传递，Kotlin toInt 还原）；
+// 未就绪/越界返回 null，宿主下次 sync 再取。口径为数据全量：featureCount=-1 / hasExtent=0 表示本次未能
+// 确定（屏幕过滤重载取不到驱动计数/四至），宿主沿用旧缓存，不以已加载子集冒充全量。
+JNIEXPORT jdoubleArray JNICALL
+Java_com_zys_globecore_NativeLib_nativeVectorLayerMeta(JNIEnv *env, jobject /*thiz*/, jlong handle, jint index) {
+    if (handle == 0) return nullptr;
+    const globecore::GlobeEngine::VectorLayerMeta meta = toGlobeEngine(handle)->vectorLayerMeta(index);
+    if (!meta.ready) return nullptr;
+    const double buf[7] = {static_cast<double>(meta.geomType), static_cast<double>(meta.featureCount),
+                           meta.hasExtent ? 1.0 : 0.0, meta.extent[0], meta.extent[1],
+                           meta.extent[2], meta.extent[3]};
+    jdoubleArray out = env->NewDoubleArray(7);
+    if (out == nullptr) return nullptr;
+    env->SetDoubleArrayRegion(out, 0, 7, buf);
+    return out;
 }
 
 // 当前相机显示级别（Navigator::displayLevel()，与 app 界面级别文本同口径）：供宿主发出屏幕范围重载前

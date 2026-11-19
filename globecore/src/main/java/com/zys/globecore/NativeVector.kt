@@ -28,20 +28,45 @@ object NativeVector {
     external fun readVectorFeatures(
         path: String, minLon: Double, minLat: Double, maxLon: Double, maxLat: Double,
         includeAllFields: Boolean, labelField: String?,
-        simplifyGeometry: Boolean, simplifyTolerance: Double
+        simplifyGeometry: Boolean, simplifyTolerance: Double,
+        layerName: String = ""
     ): String?
 
-    /** 按 FID 单要素回取全字段（延迟属性读取模式配套），未找到返回 null */
-    external fun getFeatureAttributes(path: String, featureId: Long): String?
+    /** 按 FID 在指定图层回取全字段（延迟属性读取模式配套），未找到返回 null */
+    external fun getFeatureAttributes(path: String, featureId: Long, layerName: String = ""): String?
 
     /** 执行属性 SQL 查询，返回命中要素 JSON（语句错误含 {"error":"…"}） */
     external fun queryVectorFeatures(path: String, sql: String): String?
 
-    /** 快速统计要素总数（遍历全部子图层求和），打开失败返回 -1 */
-    external fun countVectorFeatures(path: String): Int
+    /** 快速统计指定图层要素总数（layerName 为空遍历全部子图层），打开失败返回 -1 */
+    external fun countVectorFeatures(path: String, layerName: String = ""): Int
 
-    /** 按 FID 就地写回属性字段到源文件；只读驱动/字段不存在返回 false */
+    /** 按 FID 就地写回指定图层属性；只读驱动、字段不存在或数值类型错误返回 false */
     external fun updateFeatureAttributes(
-        path: String, featureId: Long, keys: Array<String>, values: Array<String>
+        path: String, featureId: Long, keys: Array<String>, values: Array<String>,
+        layerName: String = ""
     ): Boolean
+
+    /**
+     * 删除要素（gdb/shp，任意几何类型）。返回 JSON {"ok":true} / {"ok":false,"error":"…"}。
+     * backupDir 必传：进程内首次几何写前整份自动备份，备份失败拒绝写。
+     * shp 为标记删除（不自动 REPACK，文件体积不减属预期）。
+     */
+    external fun deleteVectorFeature(
+        path: String, featureId: Long, layerName: String, backupDir: String
+    ): String
+
+    /**
+     * 按线分割面图斑：lineWkt 为 WGS84 折线 WKT（LINESTRING(lon lat,…)），首末段自动延长贯穿。
+     * 最大块留原 FID（属性不动），其余块复制属性新建；面积闭合门禁不过不落库。
+     * 返回 JSON {"ok":true,"count":N,"newFids":[…]} / {"ok":false,"error":"…"}。
+     */
+    external fun splitPolygonByLine(
+        path: String, featureId: Long, lineWkt: String, layerName: String, backupDir: String
+    ): String
+
+    /** 合并两个面图斑：保留 fidKeep 的 FID 与属性，删除 fidRemove；返回 JSON {"ok":…} */
+    external fun mergeVectorFeatures(
+        path: String, fidKeep: Long, fidRemove: Long, layerName: String, backupDir: String
+    ): String
 }

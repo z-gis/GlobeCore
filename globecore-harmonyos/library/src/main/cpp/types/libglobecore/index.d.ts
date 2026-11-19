@@ -58,12 +58,15 @@ interface GlobeCore {
     featureStyleOverride: string,
     iconArgb: Int32Array | undefined | null, iconW: number, iconH: number,
     hasExtent: boolean, minLon: number, minLat: number, maxLon: number, maxLat: number,
-    maxFeatures: number): number;
+    maxFeatures: number, layerName?: string): number;
   nativeUpdateVectorExtent(handle: number, index: number, hasExtent: boolean,
     minLon: number, minLat: number, maxLon: number, maxLat: number, maxFeatures: number): void;
   nativeHasVectorLoading(handle: number): boolean;
   nativeSetVectorLayerVisible(handle: number, index: number, visible: boolean): void;
   nativeSetVectorMinLevel(handle: number, index: number, minLevel: number): void;
+  nativeSetVectorLayerOrder(handle: number, index: number, order: number): void;
+  /// [geomType, featureCount, hasExtent, minLon, minLat, maxLon, maxLat]，未就绪/越界 null
+  nativeVectorLayerMeta(handle: number, index: number): Float64Array | null;
   nativeGetCameraZoomLevel(handle: number): number;
   nativeRemoveVectorLayer(handle: number, index: number): void;
 
@@ -117,19 +120,32 @@ interface GlobeCore {
   // ── GDAL / 图层元信息（bridge/gdal_info、layer_info）──
   nativeGetGdalVersion(): string;
   nativeGetVectorDrivers(): string;
-  /// [minLon, minLat, maxLon, maxLat]，失败 null
-  nativeGetLayerExtent(path: string): Float64Array | null;
-  nativeGetVectorFieldNames(path: string): string[];
+  /// [minLon, minLat, maxLon, maxLat]，失败 null；layerName 省略时按空串处理
+  nativeGetLayerExtent(path: string, layerName?: string): Float64Array | null;
+  nativeGetVectorLayerNames(path: string): string[];
+  nativeGetVectorFieldNames(path: string, layerName?: string): string[];
   /// "名称\nproj4定义"，无 SRS null
-  nativeGetLayerSrs(path: string): string | null;
+  nativeGetLayerSrs(path: string, layerName?: string): string | null;
+  /// 矢量图层几何类型：0 点 / 1 线 / 2 面 / -1 未知或混合
+  nativeGetLayerGeomType(path: string, layerName?: string): number;
+  /// 矢量图层几何构成掩码：bit0 点 / bit1 线 / bit2 面（可组合）；打开失败/空层 0
+  nativeGetLayerGeomMask(path: string, layerName?: string): number;
 
   // ── 矢量要素 IO（bridge/vector_io，JSON 传输）──
   nativeReadVectorFeatures(path: string, minLon: number, minLat: number, maxLon: number, maxLat: number,
-    includeAllFields: boolean, labelField: string, simplifyGeometry: boolean, simplifyTolerance: number): string | null;
+    includeAllFields: boolean, labelField: string, simplifyGeometry: boolean, simplifyTolerance: number,
+    layerName?: string): string | null;
   nativeQueryVectorFeatures(path: string, sql: string): string | null;
-  nativeCountVectorFeatures(path: string): number;
-  nativeUpdateFeatureAttributes(path: string, featureId: number, keys: string[], values: string[]): boolean;
-  nativeGetFeatureAttributes(path: string, featureId: number): string | null;
+  nativeCountVectorFeatures(path: string, layerName?: string): number;
+  nativeUpdateFeatureAttributes(path: string, featureId: number, keys: string[], values: string[],
+    layerName?: string): boolean;
+  nativeGetFeatureAttributes(path: string, featureId: number, layerName?: string): string | null;
+  /// 几何编辑（gdb/shp）：返回 JSON {"ok":true,…} / {"ok":false,"error":"…"}；backupDir 必传（写前自动备份）
+  nativeDeleteVectorFeature(path: string, featureId: number, layerName: string, backupDir: string): string;
+  nativeSplitPolygonByLine(path: string, featureId: number, lineWkt: string, layerName: string,
+    backupDir: string): string;
+  nativeMergeVectorFeatures(path: string, fidKeep: number, fidRemove: number, layerName: string,
+    backupDir: string): string;
 
   // ── GeoPackage 工程数据读写（bridge/geopackage_core，JSON 与 Android 侧逐字节同构）──
   /// 读工程：返回与 Android Project.fromJson 兼容的 JSON；打不开/结构不符 null

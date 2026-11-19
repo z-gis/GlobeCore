@@ -255,7 +255,7 @@ export class NativeLib {
     featureStyleOverride: string,
     iconArgb: number[] | undefined | null, iconW: number, iconH: number,
     hasExtent: boolean, minLon: number, minLat: number, maxLon: number, maxLat: number,
-    maxFeatures: number): number {
+    maxFeatures: number, layerName: string = ''): number {
     if (handle === 0) {
       return -1;
     }
@@ -268,7 +268,7 @@ export class NativeLib {
       labelOutline, toInt32(labelOutlineColor),
       featureStyleOverride,
       toInt32Array(iconArgb), iconW, iconH,
-      hasExtent, minLon, minLat, maxLon, maxLat, maxFeatures);
+      hasExtent, minLon, minLat, maxLon, maxLat, maxFeatures, layerName);
   }
 
   static nativeUpdateVectorExtent(handle: number, index: number, hasExtent: boolean,
@@ -295,6 +295,19 @@ export class NativeLib {
     if (handle !== 0) {
       gc.nativeSetVectorMinLevel(handle, index, minLevel);
     }
+  }
+
+  static nativeSetVectorLayerOrder(handle: number, index: number, order: number): void {
+    if (handle !== 0) {
+      gc.nativeSetVectorLayerOrder(handle, index, order);
+    }
+  }
+
+  static nativeVectorLayerMeta(handle: number, index: number): number[] | null {
+    if (handle === 0) {
+      return null;
+    }
+    return toIntArray(gc.nativeVectorLayerMeta(handle, index));
   }
 
   static nativeGetCameraZoomLevel(handle: number): number {

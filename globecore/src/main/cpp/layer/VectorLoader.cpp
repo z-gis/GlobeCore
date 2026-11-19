@@ -11,8 +11,9 @@ namespace globecore {
 
 VectorLoader::VectorLoader(std::string path, VectorStyle style,
                            bool hasExtent, double minLon, double minLat,
-                           double maxLon, double maxLat, int maxFeatures)
-    : path_(std::move(path)), style_(style),
+                           double maxLon, double maxLat, int maxFeatures,
+                           std::string layerName)
+    : path_(std::move(path)), layerName_(std::move(layerName)), style_(style),
       hasExtent_(hasExtent), minLon_(minLon), minLat_(minLat), maxLon_(maxLon), maxLat_(maxLat),
       maxFeatures_(maxFeatures) {}
 
@@ -107,7 +108,7 @@ void VectorLoader::run() {
         for (const auto &kv : style_.featureOverrides)
             if (kv.second.hasLabel) labelOv[kv.first] = kv.second.labelField;
         VectorReadResult r = readVectorFile(path_, style_.labelField, hasExtent, a, b, c, d, cap,
-                                            labelOv.empty() ? nullptr : &labelOv);
+                                            labelOv.empty() ? nullptr : &labelOv, layerName_);
         const auto t1 = std::chrono::steady_clock::now();
         if (abort_.load()) {
             std::lock_guard<std::mutex> lk(mtx_);

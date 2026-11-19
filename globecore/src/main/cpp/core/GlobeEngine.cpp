@@ -238,9 +238,11 @@ std::string GlobeEngine::rasterImageError(int index) const {
 int GlobeEngine::addVectorLayer(const std::string &path, const VectorStyle &style,
                                 std::vector<uint8_t> iconRgba, int iconW, int iconH,
                                 bool hasExtent, double minLon, double minLat,
-                                double maxLon, double maxLat, int maxFeatures) {
+                                double maxLon, double maxLat, int maxFeatures,
+                                const std::string &layerName) {
     // 矢量层与瓦片层同口径：以 unique_ptr 持有保证地址稳定，加入后不删除只经可见性开关显隐。
-    auto layer = std::make_unique<VectorLayer>(path, style, hasExtent, minLon, minLat, maxLon, maxLat, maxFeatures);
+    auto layer = std::make_unique<VectorLayer>(path, style, hasExtent, minLon, minLat,
+                                               maxLon, maxLat, maxFeatures, layerName);
     // 点要素图标（可选）：在加入前设定、之后只读，GL 线程懒上传纹理（避开 UI/GL 竞争）。
     if (!iconRgba.empty() && iconW > 0 && iconH > 0) {
         layer->iconRgba = std::move(iconRgba);
@@ -253,6 +255,8 @@ int GlobeEngine::addVectorLayer(const std::string &path, const VectorStyle &styl
         std::lock_guard<std::mutex> lock(layersMtx_); // 锁内仅 push_back+取 index（同上口径）
         vectorLayers_.push_back(std::move(layer));
         index = static_cast<int>(vectorLayers_.size()) - 1;
+        // 默认压盖序 = 物理加入序：未下发 order 的宿主逐帧行为与现状一致；宿主 sync 尾循环随后幂等覆盖。
+        vectorLayers_.back()->drawOrder = index;
     }
     LOGI("GlobeEngine addVectorLayer index=%d hasExtent=%d extent=[%.6f,%.6f,%.6f,%.6f] path=%s",
          index, hasExtent ? 1 : 0, minLon, minLat, maxLon, maxLat, path.c_str());
@@ -295,6 +299,32 @@ void GlobeEngine::setVectorMinLevel(int index, int minLevel) {
 int GlobeEngine::currentZoomLevel() const {
     // 显示级别（与 app 界面同源口径）：用户按界面级别设定的 effectiveMinDisplayLevel 经此比较/门控
     return navigator_.displayLevel();
+}
+
+void GlobeEngine::setVectorLayerOrder(int index, int order) {
+    std::lock_guard<std::mutex> lock(layersMtx_);
+    if (index < 0 || static_cast<size_t>(index) >= vectorLayers_.size()) return;
+    VectorLayer &vl = *vectorLayers_[static_cast<size_t>(index)];
+    if (vl.drawOrder == order) return; // 幂等：sync 尾循环每轮全量下发，未变不触发重绘
+    vl.drawOrder = order;
+    LOGI("GlobeEngine setVectorLayerOrder index=%d order=%d", index, order);
+    if (renderCallback_) renderCallback_();
+}
+
+GlobeEngine::VectorLayerMeta GlobeEngine::vectorLayerMeta(int index) const {
+    std::lock_guard<std::mutex> lock(layersMtx_);
+    VectorLayerMeta meta;
+    if (index < 0 || static_cast<size_t>(index) >= vectorLayers_.size()) return meta;
+    const VectorGeometry &g = vectorLayers_[static_cast<size_t>(index)]->geom;
+    // metaReady 即 buildGeometry 已填且几何已被 GL 线程接管；未接管（加载中/待 drain）为 false。
+    // 各项仍可能未知（featureCount=-1 / hasExtent=false）：屏幕过滤重载取不到驱动全量值时如实报未知。
+    if (!g.metaReady) return meta;
+    meta.ready = true;
+    meta.geomType = g.geomType;
+    meta.featureCount = g.featureCount;
+    meta.hasExtent = g.hasExtent;
+    for (int i = 0; i < 4; ++i) meta.extent[i] = g.extent[i];
+    return meta;
 }
 
 void GlobeEngine::removeVectorLayer(int index) {
@@ -359,6 +389,15 @@ inline void computeOverlayBBox(VectorReadResult &r) {
     }
     r.hasBBox = any;
     if (any) { r.minLon = minLon; r.minLat = minLat; r.maxLon = maxLon; r.maxLat = maxLat; }
+    // 叠加层几何由宿主全量推送（无屏幕过滤/截断）：已加载量即全量元数据（B1-a）
+    r.fullLoad = true;
+    r.totalFeatures = static_cast<long long>(r.features.size());
+    r.totalFeaturesKnown = true;
+    r.hasFullExtent = any;
+    r.fullMinLon = minLon;
+    r.fullMinLat = minLat;
+    r.fullMaxLon = maxLon;
+    r.fullMaxLat = maxLat;
 }
 
 } // namespace
@@ -375,6 +414,7 @@ int GlobeEngine::addOverlayLayer(const VectorStyle &style,
     std::lock_guard<std::mutex> lock(layersMtx_); // 锁内仅 push_back+取 index（同上口径；叠加层随测量/轨迹高频增建，竞争窗口更密）
     vectorLayers_.push_back(std::move(layer));
     const int index = static_cast<int>(vectorLayers_.size()) - 1;
+    vectorLayers_.back()->drawOrder = index; // 叠加层之间保持加入相对序（排序键 isOverlay 恒置顶）
     LOGI("GlobeEngine addOverlayLayer index=%d", index);
     if (renderCallback_) renderCallback_();
     return index;
@@ -705,7 +745,7 @@ bool GlobeEngine::pickVectorCpu(double sxPx, double syPx, int &outLayerIndex, lo
     // 层内点/线优先于面（小目标优先）；noPick 瞬态层（选中/查询高亮）不参与拾取。
     const int camLevel = navigator_.displayLevel();
     for (int pass = 0; pass < 2; ++pass)
-    for (int li = static_cast<int>(vectorLayers_.size()) - 1; li >= 0; --li) {
+    for (int li : vectorPickOrder(vectorLayers_)) {
         const VectorLayer &vl = *vectorLayers_[static_cast<size_t>(li)];
         if ((pass == 0) != vl.isOverlay) continue; // 本趟只扫本类别层：pass 0 叠加层、pass 1 文件矢量层
         // 级别不足/隐藏/墓碑层不可拾取（与绘制同进同退，免点到看不见的图斑）；noPick 瞬态层整层跳过
@@ -801,7 +841,7 @@ bool GlobeEngine::pickVector3D(double sxPx, double syPx, int &outLayerIndex, lon
 
     const int camLevel = navigator_.displayLevel();
     for (int pass = 0; pass < 2; ++pass)
-    for (int li = static_cast<int>(vectorLayers_.size()) - 1; li >= 0; --li) {
+    for (int li : vectorPickOrder(vectorLayers_)) {
         const VectorLayer &vl = *vectorLayers_[static_cast<size_t>(li)];
         if ((pass == 0) != vl.isOverlay) continue; // 本趟只扫本类别层：pass 0 叠加层、pass 1 文件矢量层
         // 与绘制同进同退（含隐藏/级别不足/墓碑）；noPick 瞬态层整层跳过

@@ -418,8 +418,41 @@ static void emitLayerFeatures(std::vector<VectorFeatureData> &out, OGRLayer *lay
                               bool hasExtent, double minLon, double minLat, double maxLon, double maxLat,
                               int maxFeatures, int64_t &vertexTotal, int64_t vertexCap, bool &doProbe,
                               const KmlStyleIndex *kmlIdx,
-                              const std::unordered_map<long long, std::string> *labelFieldOverrides) {
+                              const std::unordered_map<std::string, int> *iconHrefIdx,
+                              const std::unordered_map<long long, std::string> *labelFieldOverrides,
+                              VectorReadResult *fullMeta) {
     if (layer == nullptr || truncated) return;
+
+    // 全量要素数（B1-a）：同一句柄廉价计数（shp/gpkg/gdb 走头信息，不扫要素）；任一子图层不可得
+    // 即整层判未知，绝不由已加载子集冒充（全量未截断加载时 readVectorFile 以已加载量精确回填）。
+    if (fullMeta != nullptr && fullMeta->totalFeaturesKnown) {
+        const GIntBig total = layer->GetFeatureCount(FALSE);
+        if (total < 0) fullMeta->totalFeaturesKnown = false;
+        else fullMeta->totalFeatures += static_cast<long long>(total);
+    }
+
+    // 声明几何类型（B1-a）：整层权威值，免受屏幕过滤子集采样误导；多子图层声明不一致 → 混合，
+    // 任一子层未声明 → 整层判未声明（宿主回落全量采样或直读，不猜）。
+    if (fullMeta != nullptr) {
+        int code = 0;
+        switch (wkbFlatten(layer->GetGeomType())) {
+            case wkbPoint: case wkbMultiPoint:
+                code = 1; break;
+            case wkbLineString: case wkbMultiLineString: case wkbCircularString:
+            case wkbCompoundCurve: case wkbMultiCurve:
+                code = 2; break;
+            case wkbPolygon: case wkbMultiPolygon: case wkbCurvePolygon: case wkbMultiSurface:
+                code = 3; break;
+            case wkbGeometryCollection:
+                code = 4; break;
+            default:
+                code = 0; break;
+        }
+        int &acc = fullMeta->declaredGeomType;
+        if (acc == -1) acc = code;
+        else if (code == 0) { if (acc != 4) acc = 0; }
+        else if (acc != 0 && acc != code) acc = 4;
+    }
 
     // 标注字段索引：labelField 为空或图层无该字段时为 -1（不读标注）。
     const int labelIdx = labelField.empty() ? -1
@@ -479,6 +512,26 @@ static void emitLayerFeatures(std::vector<VectorFeatureData> &out, OGRLayer *lay
                 lMinLon = rawExt.MinX; lMaxLon = rawExt.MaxX;
                 lMinLat = rawExt.MinY; lMaxLat = rawExt.MaxY;
                 haveWgs84Ext = true;
+            }
+        }
+        // 全量四至（B1-a）：防线1 已算出的图层 WGS84 四至即数据全量四至（与本次屏幕子集无关），
+        // 跨子图层取并集白送给元数据，零额外 GDAL 工作。无 SRS 时坐标按经纬度原样输出（与渲染同口径）。
+        if (fullMeta != nullptr && haveRawExt && (haveWgs84Ext || srcRef == nullptr)) {
+            const double fMinLon = haveWgs84Ext ? lMinLon : rawExt.MinX;
+            const double fMinLat = haveWgs84Ext ? lMinLat : rawExt.MinY;
+            const double fMaxLon = haveWgs84Ext ? lMaxLon : rawExt.MaxX;
+            const double fMaxLat = haveWgs84Ext ? lMaxLat : rawExt.MaxY;
+            if (!fullMeta->hasFullExtent) {
+                fullMeta->hasFullExtent = true;
+                fullMeta->fullMinLon = fMinLon;
+                fullMeta->fullMinLat = fMinLat;
+                fullMeta->fullMaxLon = fMaxLon;
+                fullMeta->fullMaxLat = fMaxLat;
+            } else {
+                fullMeta->fullMinLon = std::min(fullMeta->fullMinLon, fMinLon);
+                fullMeta->fullMinLat = std::min(fullMeta->fullMinLat, fMinLat);
+                fullMeta->fullMaxLon = std::max(fullMeta->fullMaxLon, fMaxLon);
+                fullMeta->fullMaxLat = std::max(fullMeta->fullMaxLat, fMaxLat);
             }
         }
         if (haveWgs84Ext) {
@@ -605,16 +658,35 @@ static void emitLayerFeatures(std::vector<VectorFeatureData> &out, OGRLayer *lay
                         // 无名兜底：按几何首点坐标签名查表（对 GDAL 的 MultiGeometry 拆分/要素顺序/屏幕过滤全免疫；仅在整层无名字时）。
                         if (picked == nullptr && kmlIdx->byName.empty() && !ksig.empty()) {
                             const auto it = kmlIdx->byGeomSig.find(ksig);
-                            if (it != kmlIdx->byGeomSig.end() && (it->second.hasFill || it->second.hasLine))
+                            if (it != kmlIdx->byGeomSig.end() &&
+                                (it->second.hasFill || it->second.hasLine || it->second.hasLabel || it->second.hasIcon))
                                 picked = &it->second;
                         }
                         if (picked != nullptr) {
                             fs.hasFill = picked->hasFill;
                             fs.hasLine = picked->hasLine;
                             for (int ci = 0; ci < 4; ++ci) { fs.fill[ci] = picked->fill[ci]; fs.line[ci] = picked->line[ci]; }
-                            fs.valid = picked->hasFill || picked->hasLine;
+                            fs.hasLabelStyle = picked->hasLabel;
+                            fs.labelHidden = picked->labelHidden;
+                            for (int ci = 0; ci < 4; ++ci) fs.labelColor[ci] = picked->labelColor[ci];
+                            fs.labelScale = picked->labelScale;
+                            // IconStyle：href → 解码图标索引（解码失败/远程 href 不在表内 → 回退宿主默认图标）
+                            if (picked->hasIcon && iconHrefIdx != nullptr) {
+                                const auto ii = iconHrefIdx->find(picked->iconHref);
+                                if (ii != iconHrefIdx->end()) {
+                                    fs.hasIcon = true;
+                                    fs.iconIndex = ii->second;
+                                    fs.iconScale = picked->iconScale;
+                                    fs.hotX = picked->hotX;
+                                    fs.hotY = picked->hotY;
+                                    fs.hotUnits = picked->hotUnits;
+                                }
+                            }
+                            fs.valid = picked->hasFill || picked->hasLine || picked->hasLabel || fs.hasIcon;
                         }
                     }
+                    // LabelStyle scale=0 → 按源文件原设置隐藏该要素标注（用户显式单要素标注覆盖优先，不被压制）
+                    if (fs.labelHidden && ovField == nullptr) label.clear();
                     // 防线 4：maxFeatures 兜底 + 顶点预算（emitGeometry 内命中任一上限置 truncated）
                     emitGeometry(out, count, truncated, maxFeatures, vertexTotal, vertexCap, geom,
                                  featFid, label, mode, extrude, fs);
@@ -648,7 +720,8 @@ static void expandBBox(const std::vector<double> &flat, bool &has, double &minX,
 VectorReadResult readVectorFile(const std::string &path, const std::string &labelField,
                                 bool hasExtent, double minLon, double minLat,
                                 double maxLon, double maxLat, int maxFeatures,
-                                const std::unordered_map<long long, std::string> *labelFieldOverrides) {
+                                const std::unordered_map<long long, std::string> *labelFieldOverrides,
+                                const std::string &layerName) {
     VectorReadResult result;
     ensureGdalRegistered();
 
@@ -697,8 +770,15 @@ VectorReadResult readVectorFile(const std::string &path, const std::string &labe
         return result;
     }
 
+    OGRLayer *selectedLayer = layerName.empty() ? nullptr : ds->GetLayerByName(layerName.c_str());
+    if (!layerName.empty() && selectedLayer == nullptr) {
+        result.error = "指定矢量图层不存在：" + layerName;
+        GDALClose(ds);
+        return result;
+    }
+
     // CAD 无坐标系（无同名 .prj 且坐标不含投影带号）：米制坐标无法定位，跳过加载并回传原因（复刻 app 逻辑）。
-    if (cadLacksSrs(path.c_str(), ds->GetLayer(0))) {
+    if (cadLacksSrs(path.c_str(), selectedLayer != nullptr ? selectedLayer : ds->GetLayer(0))) {
         GDALClose(ds);
         result.error = "该 CAD 数据无坐标系信息（无同名 .prj 且坐标不含投影带号），无法定位";
         return result;
@@ -715,23 +795,38 @@ VectorReadResult readVectorFile(const std::string &path, const std::string &labe
     bool doProbe = isKml;
     // Phase 3 逐要素配色：KML/KMZ 才自建解析样式（GDAL/LIBKML 不返回颜色/styleUrl）；非 KML 或解析空 → 整层默认。
     KmlStyleIndex kmlStyles;
-    if (isKml) kmlStyles = parseKmlStyleMap(path);
+    if (isKml) kmlStyles = parseKmlStyleMap(path, &result.icons);
     const KmlStyleIndex *kmlStylesPtr = kmlStyles.empty() ? nullptr : &kmlStyles;
+    std::unordered_map<std::string, int> iconHrefIdx;
+    for (size_t ii = 0; ii < result.icons.size(); ++ii) iconHrefIdx[result.icons[ii].href] = static_cast<int>(ii);
+    const std::unordered_map<std::string, int> *iconHrefIdxPtr = iconHrefIdx.empty() ? nullptr : &iconHrefIdx;
     // 要素容量预留：仅全量模式（无屏幕过滤）按各图层要素总数一次性扩容，免数千要素逐个
     // push_back 反复 realloc 搬迁；屏幕过滤模式命中量取决于视口，不据此预留（避免大文件高估）。
     if (!hasExtent) {
         long long est = 0;
-        for (int li = 0; li < layerCount; li++) {
-            const long long c = ds->GetLayer(li)->GetFeatureCount(false);
-            if (c > 0) est += c;
+        if (selectedLayer != nullptr) {
+            const long long c = selectedLayer->GetFeatureCount(false);
+            if (c > 0) est = c;
+        } else {
+            for (int li = 0; li < layerCount; li++) {
+                OGRLayer *layer = ds->GetLayer(li);
+                const long long c = layer != nullptr ? layer->GetFeatureCount(false) : 0;
+                if (c > 0) est += c;
+            }
         }
         if (est > 0)
             result.features.reserve(static_cast<size_t>(std::min<long long>(est, cap)));
     }
-    for (int li = 0; li < layerCount && !truncated; li++) {
-        emitLayerFeatures(result.features, ds->GetLayer(li), path.c_str(), count, truncated, labelField,
+    if (selectedLayer != nullptr) {
+        emitLayerFeatures(result.features, selectedLayer, path.c_str(), count, truncated, labelField,
                           hasExtent, minLon, minLat, maxLon, maxLat, cap, vertexTotal, vertexCap, doProbe,
-                          kmlStylesPtr, labelFieldOverrides);
+                          kmlStylesPtr, iconHrefIdxPtr, labelFieldOverrides, &result);
+    } else {
+        for (int li = 0; li < layerCount && !truncated; li++) {
+            emitLayerFeatures(result.features, ds->GetLayer(li), path.c_str(), count, truncated, labelField,
+                              hasExtent, minLon, minLat, maxLon, maxLat, cap, vertexTotal, vertexCap, doProbe,
+                              kmlStylesPtr, iconHrefIdxPtr, labelFieldOverrides, &result);
+        }
     }
     const auto t2 = std::chrono::steady_clock::now();
     if (truncated) {
@@ -771,6 +866,20 @@ VectorReadResult readVectorFile(const std::string &path, const std::string &labe
     result.minLat = minY;
     result.maxLon = maxX;
     result.maxLat = maxY;
+
+    // 全量元数据收口（B1-a）：截断时逐层计数遍历不完整 → 判未知（宿主沿用旧缓存或自行直读）；
+    // 全量未截断加载时已加载量即全量，比驱动计数更可靠，且覆盖计数不可得的驱动。
+    if (truncated) result.totalFeaturesKnown = false;
+    if (!hasExtent && !truncated) {
+        result.fullLoad = true;
+        result.totalFeatures = count;
+        result.totalFeaturesKnown = true;
+        result.hasFullExtent = has;
+        result.fullMinLon = minX;
+        result.fullMinLat = minY;
+        result.fullMaxLon = maxX;
+        result.fullMaxLat = maxY;
+    }
 
     result.ok = true;
     LOGI("[VecReload] readVectorFile 完成 open=%lldms read=%lldms features=%zu verts=%lld bbox=[%.6f,%.6f,%.6f,%.6f] path=%s",

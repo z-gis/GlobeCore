@@ -1,10 +1,13 @@
 #ifndef GLOBECORE_VECTOR_VECTORGEOMETRY_H
 #define GLOBECORE_VECTOR_VECTORGEOMETRY_H
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "vector/KmlStyle.h"
 
 namespace globecore {
 
@@ -103,7 +106,8 @@ struct PickPrimitive {
 
 /**
  * 单条矢量要素标注：锚点为「相对图层原点世界坐标」（RTC float32，与渲染顶点同口径），text 为标注文本（UTF-8）。
- * 由 VectorLoader 构建（点要素取点位置、线/面取顶点均值质心，对齐原主界面 centroidOfFlat），
+ * 由 VectorLoader 构建（点要素取点位置、面取顶点均值质心对齐原主界面 centroidOfFlat、
+ * 线取最长部件弧长中点使标注落在线中段），
  * 渲染时按屏幕空间 billboard 文本绘制（字号恒定像素、不随缩放变）。
  * 样式（色/字号/轮廓）逐条携带：buildOne 按「整层默认 → 单要素覆盖」解析写入，渲染器直接读逐条值
  * （无覆盖时即整层值，零回归）。
@@ -131,6 +135,16 @@ struct FeatureSpans {
     int fillStart = 0, fillCount = 0;
     int outRangeStart = 0, outRangeCount = 0;
     int lineRangeStart = 0, lineRangeCount = 0;
+};
+
+/// 逐点 KML 图标参数（与 pointCoords 点对齐）：index 指向 VectorGeometry.icons（-1=宿主默认图标）；
+/// scale 为源 IconStyle 倍率；hotX/hotY/hotUnits 为锚点（0=fraction 1=pixels，渲染期按图标原始宽高换算）。
+struct PointIcon {
+    int index = -1;
+    float scale = 1.0f;
+    float hotX = 0.5f;
+    float hotY = 0.5f;
+    int hotUnits = 0;
 };
 
 /**
@@ -164,6 +178,11 @@ struct VectorGeometry {
     // 点要素相对坐标 [x,y]（每点 2 floats；渲染时按样式画屏幕固定圆）
     std::vector<float> pointCoords;
 
+    // KML IconStyle 图标位图（去重）+ 逐点图标参数（与 pointCoords 点对齐）。
+    // pointIcons 空 = 整层无 KML 图标 → 渲染全走宿主默认图标（零回归）；非空时逐点 index=-1 亦回退宿主图标。
+    std::vector<KmlIconBitmap> icons;
+    std::vector<PointIcon> pointIcons;
+
     // ===== 逐顶点高程并行数组（仅含高程的图层填充，其余层为空）=====
     // 与上面各顶点组一一对齐（按顶点计数，非 float 计数）：alt 为米，mode 为 0/1（1=用 baked 高程、
     // 不再叠加整层 uVecAlt；0=贴地、走 uVecAlt 抬升）。仅 3D 球面通路（uploadGlobeVecChunks）消费：
@@ -189,6 +208,19 @@ struct VectorGeometry {
 
     // 逐要素标注（锚点 + 文本）：仅当 VectorStyle.labelField 非空且要素该字段有值时存在
     std::vector<LabelItem> labels;
+
+    // ── 图层级元数据（B1-a）：buildGeometry 由读结果直接填，零额外 GDAL 打开 ──
+    // 口径为「数据全量」而非「本次已加载子集」：屏幕过滤/预算截断时 features 只是子集，
+    // 全量值由 VectorReader 在同一句柄内取得（GetFeatureCount / 图层四至），取不到则留未知，
+    // 宿主不得以子集冒充全量（沿用旧缓存或自行直读）。
+    // metaReady：几何已构建（宿主可取元数据的判据，与各项是否已知无关）。
+    // geomType：0=空/未知 1=点 2=线 3=面 4=混合（按已加载要素采样归并，KML 混合层同既有采样口径）。
+    // featureCount：全量要素总数，-1=未知；hasExtent=false 时 extent 无意义。
+    bool metaReady = false;
+    int geomType = 0;
+    int64_t featureCount = -1;
+    bool hasExtent = false;
+    double extent[4] = {0.0, 0.0, 0.0, 0.0}; // minLon, minLat, maxLon, maxLat（WGS84）
 
     bool empty() const {
         return fillVerts.empty() && outlineVerts.empty() && lineVerts.empty() && pointCoords.empty();

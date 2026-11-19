@@ -224,6 +224,7 @@ add_library(globecore STATIC
         ${GLOBECORE_ENGINE_ROOT}/vector/MvtDecoder.cpp
         ${GLOBECORE_ENGINE_ROOT}/vector/MapboxStyle.cpp
         ${GLOBECORE_ENGINE_ROOT}/util/JsonParser.cpp
+        ${GLOBECORE_ENGINE_ROOT}/util/PngDecode.cpp
         ${GLOBECORE_ENGINE_ROOT}/raster/RasterRenderer.cpp
         ${GLOBECORE_ENGINE_ROOT}/render/Renderer.cpp
         ${GLOBECORE_ENGINE_ROOT}/render/ShaderProgram.cpp

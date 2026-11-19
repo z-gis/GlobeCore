@@ -635,8 +635,8 @@ napi_value NativeGetRasterImageError(napi_env env, napi_callback_info info) {
 // ── 矢量图层 ──
 
 napi_value NativeAddVectorLayer(napi_env env, napi_callback_info info) {
-    napi_value args[26];
-    gcohos::NapiGetArgs(env, info, 26, args);
+    napi_value args[27];
+    gcohos::NapiGetArgs(env, info, 27, args);
     int64_t handle = 0;
     if (!gcohos::NapiGetInt64(env, args[0], handle) || handle == 0) return gcohos::NapiMakeInt32(env, -1);
     const std::string path = gcohos::NapiGetString(env, args[1]);
@@ -673,9 +673,11 @@ napi_value NativeAddVectorLayer(napi_env env, napi_callback_info info) {
     gcohos::NapiGetDouble(env, args[22], minLat);
     gcohos::NapiGetDouble(env, args[23], maxLon);
     gcohos::NapiGetDouble(env, args[24], maxLat);
-    // maxFeatures 为第 26 个参数（NativeLib 末位，缺省 0 = 引擎默认上限）
+    // maxFeatures 缺省 0 = 引擎默认上限；layerName 为可选末位，空串保持旧版默认行为。
     int32_t maxFeatures = 0;
     if (args[25] != nullptr) gcohos::NapiGetInt32(env, args[25], maxFeatures);
+    const std::string layerName = args[26] != nullptr
+            ? gcohos::NapiGetString(env, args[26]) : std::string();
 
     globecore::VectorStyle style;
     unpackArgb(fillColor, style.fillR, style.fillG, style.fillB, style.fillA);
@@ -700,7 +702,7 @@ napi_value NativeAddVectorLayer(napi_env env, napi_callback_info info) {
     std::vector<uint8_t> iconRgba = iconArgbToRgba(iconArgb, iconW, iconH);
     const int index = toGlobeEngine(handle)->addVectorLayer(
             path, style, std::move(iconRgba), iconW, iconH,
-            hasExtent, minLon, minLat, maxLon, maxLat, maxFeatures);
+            hasExtent, minLon, minLat, maxLon, maxLat, maxFeatures, layerName);
     return gcohos::NapiMakeInt32(env, index);
 }
 
@@ -755,6 +757,36 @@ napi_value NativeSetVectorMinLevel(napi_env env, napi_callback_info info) {
     gcohos::NapiGetInt32(env, args[2], minLevel);
     toGlobeEngine(handle)->setVectorMinLevel(index, minLevel);
     return nullptr;
+}
+
+napi_value NativeSetVectorLayerOrder(napi_env env, napi_callback_info info) {
+    napi_value args[3];
+    gcohos::NapiGetArgs(env, info, 3, args);
+    int64_t handle = 0;
+    if (!gcohos::NapiGetInt64(env, args[0], handle) || handle == 0) return nullptr;
+    int32_t index = -1, order = 0;
+    gcohos::NapiGetInt32(env, args[1], index);
+    gcohos::NapiGetInt32(env, args[2], order);
+    toGlobeEngine(handle)->setVectorLayerOrder(index, order);
+    return nullptr;
+}
+
+/// 图层级元数据：就绪返回 Float64Array [geomType, featureCount, hasExtent, minLon, minLat, maxLon, maxLat]
+///（整数值以 double 传递，小整数精确）；未就绪/越界返回 null（口径同 JNI double[]）。
+/// 全量口径：featureCount=-1 / hasExtent=0 表示本次未能确定，宿主沿用旧缓存。
+napi_value NativeVectorLayerMeta(napi_env env, napi_callback_info info) {
+    napi_value args[2];
+    gcohos::NapiGetArgs(env, info, 2, args);
+    int64_t handle = 0;
+    if (!gcohos::NapiGetInt64(env, args[0], handle) || handle == 0) return gcohos::NapiMakeNull(env);
+    int32_t index = -1;
+    gcohos::NapiGetInt32(env, args[1], index);
+    const GlobeEngine::VectorLayerMeta meta = toGlobeEngine(handle)->vectorLayerMeta(index);
+    if (!meta.ready) return gcohos::NapiMakeNull(env);
+    const double buf[7] = {static_cast<double>(meta.geomType), static_cast<double>(meta.featureCount),
+                           meta.hasExtent ? 1.0 : 0.0, meta.extent[0], meta.extent[1],
+                           meta.extent[2], meta.extent[3]};
+    return gcohos::NapiMakeFloat64Array(env, buf, 7);
 }
 
 napi_value NativeGetCameraZoomLevel(napi_env env, napi_callback_info info) {
@@ -1059,6 +1091,8 @@ napi_value RegisterGlobeEngine(napi_env env, napi_value exports) {
         {"nativeHasVectorLoading", nullptr, NativeHasVectorLoading, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeSetVectorLayerVisible", nullptr, NativeSetVectorLayerVisible, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeSetVectorMinLevel", nullptr, NativeSetVectorMinLevel, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"nativeSetVectorLayerOrder", nullptr, NativeSetVectorLayerOrder, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"nativeVectorLayerMeta", nullptr, NativeVectorLayerMeta, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeGetCameraZoomLevel", nullptr, NativeGetCameraZoomLevel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeRemoveVectorLayer", nullptr, NativeRemoveVectorLayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeAddOverlayLayer", nullptr, NativeAddOverlayLayer, nullptr, nullptr, nullptr, napi_default, nullptr},

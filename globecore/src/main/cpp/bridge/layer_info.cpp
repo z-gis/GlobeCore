@@ -35,14 +35,14 @@ static bool projectedExtentPlausible(const OGRSpatialReference *srs, const doubl
 /**
  * 图层四至计算（矢量优先，栅格兜底），宿主图层管理与缩放到图层共用。
  */
-static bool computeLayerExtent(const char *p, double extent[4]) {
+static bool computeLayerExtent(const char *p, double extent[4], const std::string &layerName) {
     bool ok = false;
 
-    // 矢量数据：OGR 读取第一个图层的四至（支持 shp、kml，kmz 走 /vsizip/ 前缀）
+    // 矢量数据：默认读取首图层；layerName 非空时精确选择 FileGDB 等数据集的子图层。
     GDALDataset *ds = (GDALDataset *) GDALOpenEx(p, GDAL_OF_VECTOR | GDAL_OF_READONLY,
                                                  nullptr, nullptr, nullptr);
     if (ds != nullptr) {
-        OGRLayer *layer = ds->GetLayer(0);
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(0) : ds->GetLayerByName(layerName.c_str());
         if (layer != nullptr) {
             OGREnvelope ext;
             if (layer->GetExtent(&ext, TRUE) == OGRERR_NONE) {
@@ -158,20 +158,35 @@ static bool computeLayerExtent(const char *p, double extent[4]) {
 
 namespace gcbridge {
 
-bool layerExtent(const std::string &path, double extent[4]) {
+bool layerExtent(const std::string &path, double extent[4], const std::string &layerName) {
     GDALAllRegister();
-    return computeLayerExtent(path.c_str(), extent);
+    return computeLayerExtent(path.c_str(), extent, layerName);
 }
 
-std::vector<std::string> vectorFieldNames(const std::string &path) {
+std::vector<std::string> vectorLayerNames(const std::string &path) {
+    GDALAllRegister();
+    std::vector<std::string> names;
+    GDALDataset *ds = (GDALDataset *) GDALOpenEx(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY,
+                                                 nullptr, nullptr, nullptr);
+    if (ds == nullptr) return names;
+    const int count = ds->GetLayerCount();
+    names.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        OGRLayer *layer = ds->GetLayer(i);
+        if (layer != nullptr && layer->GetName() != nullptr) names.emplace_back(layer->GetName());
+    }
+    GDALClose(ds);
+    return names;
+}
+
+std::vector<std::string> vectorFieldNames(const std::string &path, const std::string &layerName) {
     GDALAllRegister();
     std::vector<std::string> names;
 
-    // OGR 读取第一个图层的字段定义（shp 取 DBF 字段，供整层样式标注字段下拉）
     GDALDataset *ds = (GDALDataset *) GDALOpenEx(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY,
                                                  nullptr, nullptr, nullptr);
     if (ds != nullptr) {
-        OGRLayer *layer = ds->GetLayer(0);
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(0) : ds->GetLayerByName(layerName.c_str());
         if (layer != nullptr) {
             OGRFeatureDefn *defn = layer->GetLayerDefn();
             const int count = defn->GetFieldCount();
@@ -186,6 +201,148 @@ std::vector<std::string> vectorFieldNames(const std::string &path) {
     return names;
 }
 
+// KML/KMZ 判定（含 /vsizip/ 前缀的 kmz 虚拟路径）：KML 驱动的层声明几何类型不可信
+// （实测 3.7/3.8 把所有子层一律报 wkbPoint，线/面也在内），几何构成必须采样要素判定。
+static bool isKmlPath(const std::string &path) {
+    std::string lp(path);
+    std::transform(lp.begin(), lp.end(), lp.begin(),
+                   [](unsigned char c) { return (char) std::tolower(c); });
+    return lp.size() >= 4 &&
+           (lp.compare(lp.size() - 4, 4, ".kml") == 0 || lp.compare(lp.size() - 4, 4, ".kmz") == 0);
+}
+
+// 采样扫描要素实际几何类型 → 掩码（bit0 点 / bit1 线 / bit2 面）。
+// budget 为剩余可扫条数（跨层共享，上限 2000 防大文件卡顿）；点线面齐了提前返回。
+static int scanGeomMask(OGRLayer *layer, int &budget) {
+    int mask = 0;
+    layer->ResetReading();
+    OGRFeature *feat = nullptr;
+    while (budget > 0 && (feat = layer->GetNextFeature()) != nullptr) {
+        const OGRGeometry *geom = feat->GetGeometryRef();
+        if (geom != nullptr) {
+            switch (wkbFlatten(geom->getGeometryType())) {
+                case wkbPoint:
+                case wkbMultiPoint:
+                    mask |= 1;
+                    break;
+                case wkbLineString:
+                case wkbMultiLineString:
+                case wkbCircularString:
+                case wkbCompoundCurve:
+                case wkbMultiCurve:
+                    mask |= 2;
+                    break;
+                case wkbPolygon:
+                case wkbMultiPolygon:
+                case wkbCurvePolygon:
+                case wkbMultiSurface:
+                    mask |= 4;
+                    break;
+                default:
+                    break;
+            }
+        }
+        OGRFeature::DestroyFeature(feat);
+        --budget;
+        if (mask == 7) break; // 点线面齐了，无需继续
+    }
+    return mask;
+}
+
+// 几何构成掩码统一入口。KML 空层名时并集扫全部子层（驱动按文件夹/样式拆层，
+// 首层可能是空文件夹，数据散在其余层；宿主渲染 KML 也是跨层合并的）。
+static int geomMaskOf(GDALDataset *ds, const std::string &path, const std::string &layerName) {
+    const bool kml = isKmlPath(path);
+    std::vector<OGRLayer *> layers;
+    if (!layerName.empty()) {
+        OGRLayer *l = ds->GetLayerByName(layerName.c_str());
+        if (l != nullptr) layers.push_back(l);
+    } else if (kml) {
+        for (int i = 0; i < ds->GetLayerCount(); ++i) {
+            OGRLayer *l = ds->GetLayer(i);
+            if (l != nullptr) layers.push_back(l);
+        }
+    } else {
+        OGRLayer *l = ds->GetLayer(0);
+        if (l != nullptr) layers.push_back(l);
+    }
+    int mask = 0;
+    int budget = 2000;
+    for (OGRLayer *layer : layers) {
+        if (!kml) {
+            // 非 KML 层声明类型已知（shp/gpkg/gdb 等）直读，免扫要素
+            switch (wkbFlatten(layer->GetGeomType())) {
+                case wkbPoint:
+                case wkbMultiPoint:
+                    mask |= 1;
+                    continue;
+                case wkbLineString:
+                case wkbMultiLineString:
+                    mask |= 2;
+                    continue;
+                case wkbPolygon:
+                case wkbMultiPolygon:
+                    mask |= 4;
+                    continue;
+                default:
+                    break; // wkbUnknown 落到采样
+            }
+        }
+        mask |= scanGeomMask(layer, budget);
+        if (mask == 7 || budget <= 0) break;
+    }
+    return mask;
+}
+
+int layerGeomType(const std::string &path, const std::string &layerName) {
+    GDALAllRegister();
+    GDALDataset *ds = (GDALDataset *) GDALOpenEx(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY,
+                                                 nullptr, nullptr, nullptr);
+    if (ds == nullptr) return -1;
+    int type = -1;
+    if (isKmlPath(path)) {
+        // KML 层声明不可信（驱动把所有子层一律报 wkbPoint）：按要素采样；
+        // 单一几何给对应类型，混合/空层 -1
+        const int mask = geomMaskOf(ds, path, layerName);
+        if (mask == 1) type = 0;
+        else if (mask == 2) type = 1;
+        else if (mask == 4) type = 2;
+    } else {
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(0) : ds->GetLayerByName(layerName.c_str());
+        if (layer != nullptr) {
+            switch (wkbFlatten(layer->GetGeomType())) {
+                case wkbPoint:
+                case wkbMultiPoint:
+                    type = 0;
+                    break;
+                case wkbLineString:
+                case wkbMultiLineString:
+                    type = 1;
+                    break;
+                case wkbPolygon:
+                case wkbMultiPolygon:
+                    type = 2;
+                    break;
+                default:
+                    type = -1;
+                    break;
+            }
+        }
+    }
+    GDALClose(ds);
+    return type;
+}
+
+int layerGeomMask(const std::string &path, const std::string &layerName) {
+    GDALAllRegister();
+    GDALDataset *ds = (GDALDataset *) GDALOpenEx(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY,
+                                                 nullptr, nullptr, nullptr);
+    if (ds == nullptr) return 0;
+    const int mask = geomMaskOf(ds, path, layerName);
+    GDALClose(ds);
+    return mask;
+}
+
 } // namespace gcbridge
 
 /**
@@ -193,7 +350,7 @@ std::vector<std::string> vectorFieldNames(const std::string &path) {
  * 返回“坐标系名称 + proj4 定义”（两者以换行分隔），无 SRS 或打开失败返回 nullptr。
  * 供图层信息对话框展示原始文件坐标系。
  */
-static char *computeLayerSrs(const char *p) {
+static char *computeLayerSrs(const char *p, const std::string &layerName) {
     std::string out;
 
     // KML/KMZ 按 OGC KML 标准固定为 WGS84 地理坐标系；部分 GDAL KML 驱动不显式返回 SRS，
@@ -209,12 +366,12 @@ static char *computeLayerSrs(const char *p) {
         return kbuf;
     }
 
-    // 矢量数据：OGR 读取第一个图层的空间参考（shp 等）
+    // 矢量数据：OGR 读取指定图层的空间参考（空图层名取首图层）
     GDALDataset *ds = (GDALDataset *) GDALOpenEx(p, GDAL_OF_VECTOR | GDAL_OF_READONLY,
                                                  nullptr, nullptr, nullptr);
     OGRSpatialReference *srs = nullptr;
     if (ds != nullptr) {
-        OGRLayer *layer = ds->GetLayer(0);
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(0) : ds->GetLayerByName(layerName.c_str());
         if (layer != nullptr) {
             srs = resolveSourceSrs(p, layer);
         }
@@ -263,9 +420,9 @@ static char *computeLayerSrs(const char *p) {
 
 namespace gcbridge {
 
-std::string layerSrs(const std::string &path) {
+std::string layerSrs(const std::string &path, const std::string &layerName) {
     GDALAllRegister();
-    char *srs = computeLayerSrs(path.c_str());
+    char *srs = computeLayerSrs(path.c_str(), layerName);
     if (srs == nullptr) return "";
     std::string out(srs);
     CPLFree(srs);
@@ -278,19 +435,37 @@ std::string layerSrs(const std::string &path) {
 #if !defined(__OHOS__) && !defined(GLOBECORE_DESKTOP)
 #include <jni.h>
 
+static std::string jniOptionalString(JNIEnv *env, jstring value) {
+    if (value == nullptr) return "";
+    const char *chars = env->GetStringUTFChars(value, nullptr);
+    if (chars == nullptr) return "";
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
+static jobjectArray jniStringArray(JNIEnv *env, const std::vector<std::string> &values) {
+    jclass stringClass = env->FindClass("java/lang/String");
+    jobjectArray result = env->NewObjectArray(static_cast<jsize>(values.size()), stringClass, nullptr);
+    for (jsize i = 0; i < static_cast<jsize>(values.size()); i++) {
+        jstring value = env->NewStringUTF(values[i].c_str());
+        env->SetObjectArrayElement(result, i, value);
+        env->DeleteLocalRef(value);
+    }
+    return result;
+}
+
 extern "C"
 JNIEXPORT jdoubleArray JNICALL
 Java_com_zys_globecore_NativeLayerInfo_getLayerExtent(
-        JNIEnv *env, jobject /*thiz*/, jstring path) {
+        JNIEnv *env, jobject /*thiz*/, jstring path, jstring layerName) {
 
     const char *p = env->GetStringUTFChars(path, nullptr);
     if (p == nullptr) return nullptr;
     double extent[4] = {0, 0, 0, 0};
-    const bool ok = gcbridge::layerExtent(p, extent);
+    const bool ok = gcbridge::layerExtent(p, extent, jniOptionalString(env, layerName));
     env->ReleaseStringUTFChars(path, p);
-    if (!ok) {
-        return nullptr;
-    }
+    if (!ok) return nullptr;
     jdoubleArray result = env->NewDoubleArray(4);
     env->SetDoubleArrayRegion(result, 0, 4, extent);
     return result;
@@ -298,37 +473,62 @@ Java_com_zys_globecore_NativeLayerInfo_getLayerExtent(
 
 extern "C"
 JNIEXPORT jobjectArray JNICALL
-Java_com_zys_globecore_NativeLayerInfo_getVectorFieldNames(
+Java_com_zys_globecore_NativeLayerInfo_getVectorLayerNames(
         JNIEnv *env, jobject /*thiz*/, jstring path) {
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return nullptr;
+    std::vector<std::string> names = gcbridge::vectorLayerNames(p);
+    env->ReleaseStringUTFChars(path, p);
+    return jniStringArray(env, names);
+}
+
+extern "C"
+JNIEXPORT jobjectArray JNICALL
+Java_com_zys_globecore_NativeLayerInfo_getVectorFieldNames(
+        JNIEnv *env, jobject /*thiz*/, jstring path, jstring layerName) {
 
     const char *p = env->GetStringUTFChars(path, nullptr);
     if (p == nullptr) return nullptr;
-    std::vector<std::string> names = gcbridge::vectorFieldNames(p);
+    std::vector<std::string> names = gcbridge::vectorFieldNames(p, jniOptionalString(env, layerName));
     env->ReleaseStringUTFChars(path, p);
-
-    jclass stringClass = env->FindClass("java/lang/String");
-    jobjectArray result = env->NewObjectArray(static_cast<jsize>(names.size()), stringClass, nullptr);
-    for (jsize i = 0; i < static_cast<jsize>(names.size()); i++) {
-        jstring name = env->NewStringUTF(names[i].c_str());
-        env->SetObjectArrayElement(result, i, name);
-        env->DeleteLocalRef(name);
-    }
-    return result;
+    return jniStringArray(env, names);
 }
 
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_zys_globecore_NativeLayerInfo_getLayerSrs(
-        JNIEnv *env, jobject /*thiz*/, jstring path) {
+        JNIEnv *env, jobject /*thiz*/, jstring path, jstring layerName) {
 
     const char *p = env->GetStringUTFChars(path, nullptr);
     if (p == nullptr) return nullptr;
-    std::string srs = gcbridge::layerSrs(p);
+    std::string srs = gcbridge::layerSrs(p, jniOptionalString(env, layerName));
     env->ReleaseStringUTFChars(path, p);
-    if (srs.empty()) {
-        return nullptr;
-    }
+    if (srs.empty()) return nullptr;
     return env->NewStringUTF(srs.c_str());
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_zys_globecore_NativeLayerInfo_getLayerGeomType(
+        JNIEnv *env, jobject /*thiz*/, jstring path, jstring layerName) {
+
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return -1;
+    const int type = gcbridge::layerGeomType(p, jniOptionalString(env, layerName));
+    env->ReleaseStringUTFChars(path, p);
+    return type;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_zys_globecore_NativeLayerInfo_getLayerGeomMask(
+        JNIEnv *env, jobject /*thiz*/, jstring path, jstring layerName) {
+
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return 0;
+    const int mask = gcbridge::layerGeomMask(p, jniOptionalString(env, layerName));
+    env->ReleaseStringUTFChars(path, p);
+    return mask;
 }
 
 #endif // !__OHOS__

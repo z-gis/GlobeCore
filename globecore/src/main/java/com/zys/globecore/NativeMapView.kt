@@ -323,7 +323,8 @@ class NativeMapView @JvmOverloads constructor(
         iconW: Int = 0,
         iconH: Int = 0,
         extent: VectorExtent? = null,
-        maxFeatures: Int = 0
+        maxFeatures: Int = 0,
+        layerName: String = ""
     ): Int {
         val h = nativeHandle
         val index = if (h != 0L) NativeLib.nativeAddVectorLayer(
@@ -335,7 +336,7 @@ class NativeMapView @JvmOverloads constructor(
             iconArgb, iconW, iconH,
             extent != null,
             extent?.minLon ?: 0.0, extent?.minLat ?: 0.0,
-            extent?.maxLon ?: 0.0, extent?.maxLat ?: 0.0, maxFeatures
+            extent?.maxLon ?: 0.0, extent?.maxLat ?: 0.0, maxFeatures, layerName
         ) else -1
         requestRender()
         return index
@@ -395,6 +396,31 @@ class NativeMapView @JvmOverloads constructor(
         val h = nativeHandle
         if (h != 0L) NativeLib.nativeSetVectorMinLevel(h, index, minLevel)
         requestRender()
+    }
+
+    /**
+     * 设置矢量层压盖序（顺序方案A）：[order] 为宿主 doc 数组位置（「列表顶=最上层」由宿主换算后下发）。
+     * native 全部矢量绘制/拾取 pass 按 (isOverlay, drawOrder, index) 排序遍历；容器不物理重排 → index 稳定、
+     * 墓碑与 key→index 映射不受影响，叠加层恒置顶。越界忽略、值未变不触发重绘（sync 尾循环可全量幂等下发）。
+     */
+    fun setVectorLayerOrder(index: Int, order: Int) {
+        val h = nativeHandle
+        if (h != 0L) NativeLib.nativeSetVectorLayerOrder(h, index, order)
+    }
+
+    /**
+     * 取图层级元数据（几何类型/全量要素数/数据全量 WGS84 四至）：来自 native 读取链，零额外 GDAL 打开。
+     * 几何尚未被 GL 线程接管（含隐藏/级别不足层的首载）或 index 越界返回 null，宿主下次 sync 再取。
+     * 各项仍可能未知（featureCount=-1 / hasExtent=false）：屏幕过滤重载取不到驱动全量值时如实报未知，
+     * 宿主应沿用旧缓存。纯状态查询、不触发重绘，可 UI 线程调用。
+     */
+    fun vectorLayerMeta(index: Int): VectorLayerMeta? {
+        val h = nativeHandle
+        if (h == 0L) return null
+        val m = NativeLib.nativeVectorLayerMeta(h, index) ?: return null
+        if (m.size < 7) return null
+        return VectorLayerMeta(m[0].toInt(), m[1].toLong(), m[2] != 0.0,
+            doubleArrayOf(m[3], m[4], m[5], m[6]))
     }
 
     /**

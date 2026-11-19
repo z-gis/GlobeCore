@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "vector/KmlStyle.h"
+
 namespace globecore {
 
 /**
@@ -46,6 +48,8 @@ enum class VecAltMode {
 
 /// 逐要素 KML 样式覆盖（Phase 3）：命中 KML <Style> 时以 KML 色覆盖对应通道（RGBA，[0,1]），未命中通道沿用整层默认。
 /// hasFill 驱动面填充色；hasLine 同时驱动线要素色与面描边色（KML 多边形边框取 LineStyle 色）。
+/// LabelStyle 原设置：hasLabelStyle=命中 LabelStyle；labelHidden=scale 0 显式隐藏该要素标注；
+/// labelColor/labelScale 为源文件文字色与字号倍率（相对整层 labelSize 相乘）。
 /// 线宽不支持逐要素（渲染期按整层 uniform 施加于 miter 带），故只带颜色。valid=false 表示无覆盖（零影响）。
 struct VecFeatureStyle {
     bool valid = false;
@@ -53,6 +57,18 @@ struct VecFeatureStyle {
     float fill[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     bool hasLine = false;
     float line[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool hasLabelStyle = false;
+    bool labelHidden = false;
+    float labelColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float labelScale = 1.0f;
+    // IconStyle 原设置：hasIcon=命中且图标解码成功；iconIndex 指向 VectorReadResult.icons；
+    // iconScale 为源文件倍率（渲染期 ×32px 基准 ×density）；hotX/hotY/hotUnits 为锚点（0=fraction 1=pixels）。
+    bool hasIcon = false;
+    int iconIndex = -1;
+    float iconScale = 1.0f;
+    float hotX = 0.5f;
+    float hotY = 0.5f;
+    int hotUnits = 0;
 };
 
 /// 单个矢量要素的摊平几何（坐标均为 WGS84 经度/纬度）
@@ -103,14 +119,37 @@ struct VectorReadResult {
     double maxLon = 0.0;
     double maxLat = 0.0;
 
+    // ── 图层级全量元数据（B1-a）：与上面的「已加载 bbox」（供 RTC 原点）严格区分 ──
+    // features 可能是屏幕过滤/预算截断后的子集，故全量要素数与全量四至另行给出：
+    // 全量模式（无屏幕过滤且未截断）直接取已加载量；屏幕过滤模式取同一 ds 句柄的
+    // GetFeatureCount(FALSE) 与图层四至（防线1 本就已算），零额外 GDAL 打开。
+    // totalFeaturesKnown=false / hasFullExtent=false 表示本次未能确定，宿主沿用旧缓存或自行直读。
+    long long totalFeatures = 0;
+    bool totalFeaturesKnown = true;
+    bool hasFullExtent = false;
+    double fullMinLon = 0.0;
+    double fullMinLat = 0.0;
+    double fullMaxLon = 0.0;
+    double fullMaxLat = 0.0;
+    // 图层声明几何类型（1 点 / 2 线 / 3 面 / 4 混合 / 0 未声明 / -1 未采集）：屏幕过滤子集采样出的
+    // 单一类型不能代表整层（KML/dxf 常声明 wkbUnknown），故优先用声明值；未声明且非全量加载时报 0 未知。
+    int declaredGeomType = -1;
+    // 本次是否整层全量加载（无屏幕过滤且未截断）：全量时采样类型即整层类型
+    bool fullLoad = false;
+
     // 本层是否含逐要素高程（任一要素 altMode 非 Clamp）。buildGeometry 据此决定是否烘焙并行高程数组，
     // 非高程层完全跳过 → 巨层零额外内存/耗时。
     bool hasElevation = false;
+
+    // KML IconStyle 解码出的图标位图（去重，按 href）；非 KML / 无图标恒空。
+    // 要素 style.iconIndex 指向本表；渲染器据此建图集。
+    std::vector<KmlIconBitmap> icons;
 };
 
 /**
- * 读取矢量文件（遍历全部子图层，dwg 等格式实体分布在多子图层）。
- * 内部确保 GDAL 已注册；打开失败 / CAD 无坐标系时返回 ok=false + error。
+ * 读取矢量文件（默认遍历全部子图层，dwg 等格式实体分布在多子图层）。
+ * [layerName] 非空时仅读取该名称的子图层（FileGDB 等多要素类数据集必须按此隔离 FID）。
+ * 内部确保 GDAL 已注册；打开失败 / 指定图层不存在 / CAD 无坐标系时返回 ok=false + error。
  * [labelField] 非空时逐要素读该属性字段值（trim 后）写入 VectorFeatureData.label；为空则不读标注。
  * [hasExtent] 为 true 时按屏幕四至 [minLon,minLat,maxLon,maxLat] 空间过滤（shp 无 .qix 时自动创建），
  * 否则整文件全量读取；[maxFeatures] 为单次加载要素预算（≤0 取硬上限 10000，命中超出则截断防 OOM）。
@@ -121,7 +160,8 @@ VectorReadResult readVectorFile(const std::string &path, const std::string &labe
                                 double minLon = 0.0, double minLat = 0.0,
                                 double maxLon = 0.0, double maxLat = 0.0,
                                 int maxFeatures = 0,
-                                const std::unordered_map<long long, std::string> *labelFieldOverrides = nullptr);
+                                const std::unordered_map<long long, std::string> *labelFieldOverrides = nullptr,
+                                const std::string &layerName = std::string());
 
 } // namespace globecore
 

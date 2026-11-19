@@ -149,7 +149,8 @@ internal object NativeLib {
         labelOutline: Boolean, labelOutlineColor: Int,
         featureStyleOverride: String,
         iconArgb: IntArray?, iconW: Int, iconH: Int,
-        hasExtent: Boolean, minLon: Double, minLat: Double, maxLon: Double, maxLat: Double, maxFeatures: Int
+        hasExtent: Boolean, minLon: Double, minLat: Double, maxLon: Double, maxLat: Double, maxFeatures: Int,
+        layerName: String
     ): Int
 
     /**
@@ -179,6 +180,21 @@ internal object NativeLib {
      * < minLevel 时整层隐藏（不绘制/不上传/不可拾取/不计入加载提示），≤0 不限。越界/叠加层忽略；变更触发一帧重绘。
      */
     external fun nativeSetVectorMinLevel(handle: Long, index: Int, minLevel: Int)
+
+    /**
+     * 设置矢量层压盖序（顺序方案A）：[order] 为宿主 doc 数组位置（「列表顶=最上层」由宿主换算后下发）。
+     * native 全部矢量绘制/拾取 pass 按 (isOverlay, drawOrder, index) 排序遍历，容器不物理重排 → index 稳定、
+     * 墓碑与 key→index 映射不受影响；叠加层恒置顶。越界忽略、值未变不重绘（宿主 sync 尾循环全量幂等下发）。
+     */
+    external fun nativeSetVectorLayerOrder(handle: Long, index: Int, order: Int)
+
+    /**
+     * 图层级元数据（B1-a，取自读取链全量口径、零额外 GDAL 打开）：就绪返回
+     * `[geomType, featureCount, hasExtent, minLon, minLat, maxLon, maxLat]`（整数值以 double 传递，toInt 还原），
+     * 未就绪/越界返回 null（宿主下次 sync 再取）。geomType：0 空/未知、1 点、2 线、3 面、4 混合；
+     * featureCount 为数据全量要素总数（-1=本次未能确定，宿主沿用旧缓存）；extent 为数据全量 WGS84 四至。
+     */
+    external fun nativeVectorLayerMeta(handle: Long, index: Int): DoubleArray?
 
     /** 当前相机显示级别（与矢量级别可见性同口径，同源 app MercatorZoom.altitudeToLevel）：供发出屏幕范围重载前判定级别达标。句柄无效返回 0。 */
     external fun nativeGetCameraZoomLevel(handle: Long): Int

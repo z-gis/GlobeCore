@@ -44,6 +44,11 @@ else
 fi
 export API GC_PFX
 
+# ONLY_ABI：只编指定 ABI（探针用，如 ONLY_ABI=arm64-v8a）；缺省编全部
+if [ -n "${ONLY_ABI:-}" ]; then
+  ABIS=("$ONLY_ABI")
+fi
+
 # 构建工作区根：放 ndk/、cmake/、export/、third-party/ 等子目录；默认即脚本目录，可环境变量覆盖
 # WSL 且脚本位于 Windows 挂载盘（/mnt/<盘>，9p/drvfs）时：NDK/cmake 解压出的符号链接与可执行位
 # 无法保留（clang 等变成坏链接），交叉编译必然失败。此时自动把工作区重定向到 WSL 原生目录（ext4），
@@ -105,10 +110,11 @@ else
   export JNI_LIBS_DIR=${JNI_LIBS_DIR:-$REPO_ROOT/globecore/src/main/cpp/jniLibs}
 fi
 
-# 本脚本链产出的 .a 清单（每 ABI 14 个）：前 13 个链式构建，libcurl.a 由链内 build-openssl + build-curl 产出
+# 本脚本链产出的 .a 清单（每 ABI 16 个）：前 13 个链式构建，libcurl.a 由链内 build-openssl + build-curl 产出；
+# libgeos.a/libgeos_c.a 由 build-geos.sh 产出（GEOS 供 GDAL 几何运算：分割/合并）
 LIBS=(libgdal.a libproj.a libsqlite3.a libkmlbase.a libkmldom.a libkmlengine.a \
       libkmlxsd.a libkmlconvenience.a libkmlregionator.a liburiparser.a \
-      libminizip.a libexpat.a libz.a libcurl.a)
+      libminizip.a libexpat.a libz.a libcurl.a libgeos.a libgeos_c.a)
 
 # build_one_abi <ABI>：按依赖顺序构建全部第三方库 + GDAL，产物安装到 $PREFIX/lib
 build_one_abi() {
@@ -182,6 +188,9 @@ build_one_abi() {
 
   cd "$MAIN_DIR"
 
+  # SKIP_THIRD_PARTY=1：跳过已安装到 $PREFIX 的三方库重编（探针/只重编 GDAL 用）。
+  # GEOS 不在此列：build-geos.sh 自带「已装即跳过」幂等闸，首次引入时必编。
+  if [ "${SKIP_THIRD_PARTY:-0}" != "1" ]; then
   echo "--------expat--------"
   source "$BASE_PATH/build-expat.sh"
 
@@ -215,6 +224,12 @@ build_one_abi() {
 
   echo "--------proj--------"
   source "$BASE_PATH/build-proj.sh"
+  else
+    echo "[SKIP_THIRD_PARTY] 跳过三方库重编（expat/minizip/uriparser/openssl/curl/boost/libkml/sqlite/proj），复用 $PREFIX"
+  fi
+
+  echo "--------geos--------"
+  source "$BASE_PATH/build-geos.sh"
 
   echo "--------Build GDAL--------"
   export GDAL_VERSION=3.7.0
@@ -242,6 +257,7 @@ build_one_abi() {
      "-DCMAKE_PREFIX_PATH=$PREFIX;$GC_SYSROOT_USR" \
      -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=NEVER \
      -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=NEVER \
+     -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=NEVER \
      -DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=NO \
      -DPROJ_INCLUDE_DIR=$PREFIX/include \
      -DPROJ_LIBRARY=$PREFIX/lib/libproj.a \
@@ -257,9 +273,13 @@ build_one_abi() {
      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
      -DGDAL_BUILD_OPTIONAL_DRIVERS=OFF \
      -DOGR_BUILD_OPTIONAL_DRIVERS=OFF \
+     -DGDAL_USE_GEOS=ON \
+     -DGEOS_INCLUDE_DIR=$PREFIX/include \
+     -DGEOS_LIBRARY=$PREFIX/lib/libgeos_c.a \
      -DGDAL_USE_SQLITE3=ON \
      -DOGR_ENABLE_DRIVER_SQLITE=ON \
      -DOGR_ENABLE_DRIVER_GPKG=ON \
+     -DOGR_ENABLE_DRIVER_OPENFILEGDB=ON \
      -DGDAL_ENABLE_DRIVER_GPKG=ON \
      -DOGR_ENABLE_DRIVER_DXF=ON \
      -DOGR_ENABLE_DRIVER_LIBKML=ON \
@@ -292,9 +312,14 @@ build_one_abi() {
    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
    -DGDAL_BUILD_OPTIONAL_DRIVERS=OFF \
    -DOGR_BUILD_OPTIONAL_DRIVERS=OFF \
+   -DBUILD_APPS=OFF \
+   -DGDAL_USE_GEOS=ON \
+   -DGEOS_INCLUDE_DIR=$PREFIX/include \
+   -DGEOS_LIBRARY=$PREFIX/lib/libgeos_c.a \
    -DGDAL_USE_SQLITE3=ON \
    -DOGR_ENABLE_DRIVER_SQLITE=ON \
    -DOGR_ENABLE_DRIVER_GPKG=ON \
+   -DOGR_ENABLE_DRIVER_OPENFILEGDB=ON \
    -DGDAL_ENABLE_DRIVER_GPKG=ON \
    -DOGR_ENABLE_DRIVER_DXF=ON \
    -DOGR_ENABLE_DRIVER_LIBKML=ON \
@@ -351,6 +376,7 @@ install_headers() {
       zlib.h|zconf.h)              cp -f "$f" "$dst/" ;;
       proj.h|geodesic.h|proj_*.h)  mkdir -p "$dst/proj";   cp -f "$f" "$dst/proj/" ;;
       sqlite3.h|sqlite3ext.h)      mkdir -p "$dst/sqlite"; cp -f "$f" "$dst/sqlite/" ;;
+      geos_c.h)                    mkdir -p "$dst/geos";   cp -f "$f" "$dst/geos/" ;;
       expat*.h)                    : ;;   # 模块不经顶层引用 expat，避免扫进 gdal/
       *)                           mkdir -p "$dst/gdal";   cp -f "$f" "$dst/gdal/" ;;
     esac
@@ -359,6 +385,7 @@ install_headers() {
   [ -d "$src/proj" ]    && { mkdir -p "$dst/proj";    cp -rf "$src/proj/."    "$dst/proj/"; }
   [ -d "$src/curl" ]    && { mkdir -p "$dst/curl";    cp -rf "$src/curl/."    "$dst/curl/"; }
   [ -d "$src/openssl" ] && { mkdir -p "$dst/openssl"; cp -rf "$src/openssl/." "$dst/openssl/"; }
+  [ -d "$src/geos" ]    && { mkdir -p "$dst/geos";    cp -rf "$src/geos/."    "$dst/geos/"; }
   echo "[headers] 刷新三方头 -> $dst （gdal/proj/sqlite/curl/openssl/zlib）"
 }
 

@@ -138,7 +138,8 @@ public:
     int addVectorLayer(const std::string &path, const VectorStyle &style,
                        std::vector<uint8_t> iconRgba = {}, int iconW = 0, int iconH = 0,
                        bool hasExtent = false, double minLon = 0.0, double minLat = 0.0,
-                       double maxLon = 0.0, double maxLat = 0.0, int maxFeatures = 0);
+                       double maxLon = 0.0, double maxLat = 0.0, int maxFeatures = 0,
+                       const std::string &layerName = std::string());
 
     /// 按新屏幕范围重载指定矢量层（index 为 [addVectorLayer] 次序）。转发到 VectorLoader::reload，
     /// 后台按新范围重读建新几何，就绪后由 GL 线程同帧替换旧几何（Swap-on-ready，无空窗）。
@@ -154,6 +155,26 @@ public:
     /// 相机显示级别 < [minLevel] 时整层隐藏（不绘制/不上传/不可拾取/不计入加载提示），
     /// ≤0 为不限。内存叠加层不受影响（恒为不限）。越界忽略；变更后触发一帧重绘使即时生效。
     void setVectorMinLevel(int index, int minLevel);
+
+    /// 设置指定矢量层的压盖序（顺序方案A）：[order] 为宿主 doc 数组位置（「列表顶=最上层」由宿主
+    /// 换算后下发）。Renderer 全部矢量 pass 按 (isOverlay, drawOrder, index) 稳定排序遍历；容器不物理
+    /// 重排 → index 稳定、墓碑与 key→index 映射不受影响。叠加层恒置顶、其间保持加入相对序。
+    /// 越界忽略；值未变不触发重绘（宿主 sync 尾循环全量幂等下发，含懒加入层的初始 order）。
+    void setVectorLayerOrder(int index, int order);
+
+    /// 图层级元数据（B1-a）：几何被 GL 线程接管后 ready=true；geomType/featureCount/extent 由
+    /// buildGeometry 读结果直填（零额外 GDAL 打开）。未就绪 ready=false，宿主下次 sync 再取。
+    /// 口径为「数据全量」而非本次加载子集：featureCount 为全量要素总数（-1=本次未能确定，宿主沿用旧缓存），
+    /// extent 为数据全量 WGS84 [minLon,minLat,maxLon,maxLat]（hasExtent=false 时无意义）。
+    /// geomType：0=空/未知 1=点 2=线 3=面 4=混合（按已加载要素采样归并）。
+    struct VectorLayerMeta {
+        bool ready = false;
+        int geomType = 0;
+        int64_t featureCount = -1;
+        bool hasExtent = false;
+        double extent[4] = {0.0, 0.0, 0.0, 0.0};
+    };
+    VectorLayerMeta vectorLayerMeta(int index) const;
 
     /// 当前相机显示级别（Navigator::displayLevel()，与 app 界面级别文本同一口径）：
     /// 供宿主在发出屏幕范围重载前判定级别是否达标，级别不足跳过无谓加载。可任意线程调用。
@@ -301,7 +322,8 @@ private:
     // 口径：drawFrame 全程持有（GL 帧内不突变容器）；各 add* 仅在 push_back/取 index 的极短临界区持有
     // （GDAL info() 等耗时打开一律留在锁外，避免饿死 GL 线程）。其余读取方法只读不重排容器：
     // 容器仅增不 erase（删除为墓碑），UI 侧读与 UI 侧增同线程串行，与 GL 只读遍历并发安全。
-    std::mutex layersMtx_;
+    // mutable：const 查询方法（vectorLayerMeta）也须持锁读容器，与 addErrMtx_/pickMtx_ 同口径。
+    mutable std::mutex layersMtx_;
 
     // 最近一次 addRasterLayer 失败原因（UI 线程写、任意线程读，addErrMtx_ 防撕裂）
     mutable std::mutex addErrMtx_;

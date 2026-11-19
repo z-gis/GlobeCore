@@ -10,10 +10,16 @@
 #include <strings.h>
 #include <unistd.h>
 #include <ctime>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <list>
 #include <unordered_map>
+#include <unordered_set>
+#include <functional>
 #include <sys/stat.h>
+#include <dirent.h>
 
 #include "gdal/ogrsf_frmts.h"
 #include "gdal/gdal_priv.h"
@@ -497,7 +503,7 @@ namespace gcbridge {
 std::string readVectorFeatures(const std::string &pathStr,
                                double minLon, double minLat, double maxLon, double maxLat,
                                bool hasFilter, bool includeAll, const std::string &labelField,
-                               bool simplify, double simplifyTol) {
+                               bool simplify, double simplifyTol, const std::string &layerName) {
     GDALAllRegister();
     // 返回约定：空串 = 数据源打开失败（对应 JNI null）；{"error":...} = 业务错误文本
 
@@ -541,9 +547,18 @@ std::string readVectorFeatures(const std::string &pathStr,
         return "";
     }
 
+    OGRLayer *selectedLayer = layerName.empty() ? nullptr : ds->GetLayerByName(layerName.c_str());
+    if (!layerName.empty() && selectedLayer == nullptr) {
+        GDALClose(ds);
+        std::string out = "{\"error\":\"指定矢量图层不存在：";
+        jsonEscape(out, layerName.c_str());
+        out += "\"}";
+        return out;
+    }
+
     // CAD 无坐标系（无同名 .prj 且坐标不含投影带号）：米制坐标无法定位，不按 WGS84 原样输出，
     // 回传错误文本由界面提示并跳过加载（避免错位显示）。
-    if (cadLacksSrs(pathStr.c_str(), ds->GetLayer(0))) {
+    if (cadLacksSrs(pathStr.c_str(), selectedLayer != nullptr ? selectedLayer : ds->GetLayer(0))) {
         GDALClose(ds);
         return "{\"error\":\"该 CAD 数据无坐标系信息（无同名 .prj 且坐标不含投影带号），无法定位，已跳过加载\"}";
     }
@@ -556,13 +571,20 @@ std::string readVectorFeatures(const std::string &pathStr,
     // hasFilter：仅读屏幕 box 内要素（含缓冲），从源头限制读取量；
     // 入口层以「任一为 NaN 即不过滤」口径归一后传入（Android/鸿蒙一致）。
 
-    // 遍历全部图层（dwg 等格式的实体分布在多个子图层）
-    int layerCount = ds->GetLayerCount();
-    for (int li = 0; li < layerCount && !truncated; li++) {
-        emitLayerFeatures(out, ds->GetLayer(li), pathStr.c_str(), firstFeature, count, truncated,
+    // 默认遍历全部图层（dwg 等格式的实体分布在多个子图层）；指定 layerName 时严格只读该层。
+    if (selectedLayer != nullptr) {
+        emitLayerFeatures(out, selectedLayer, pathStr.c_str(), firstFeature, count, truncated,
                           hasFilter, minLon, minLat, maxLon, maxLat,
                           includeAll, labelField.empty() ? nullptr : labelField.c_str(),
                           simplify, simplifyTol);
+    } else {
+        int layerCount = ds->GetLayerCount();
+        for (int li = 0; li < layerCount && !truncated; li++) {
+            emitLayerFeatures(out, ds->GetLayer(li), pathStr.c_str(), firstFeature, count, truncated,
+                              hasFilter, minLon, minLat, maxLon, maxLat,
+                              includeAll, labelField.empty() ? nullptr : labelField.c_str(),
+                              simplify, simplifyTol);
+        }
     }
 
     if (truncated) {
@@ -634,18 +656,22 @@ std::string queryVectorFeatures(const std::string &pathStr, const std::string &s
  * 供上层判定小数据集是否直接全量渲染（避开按屏幕四至过滤+动态重载的开销）。
  * 打开失败返回 -1。
  */
-long long countVectorFeatures(const std::string &path) {
+long long countVectorFeatures(const std::string &path, const std::string &layerName) {
     if (path.empty()) return -1;
     GDALAllRegister();
 
     GDALDataset *ds = (GDALDataset *) GDALOpenEx(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY,
                                                  nullptr, nullptr, nullptr);
     if (ds == nullptr) return -1;
+    if (!layerName.empty() && ds->GetLayerByName(layerName.c_str()) == nullptr) {
+        GDALClose(ds);
+        return -1;
+    }
 
     GIntBig total = 0;
-    int layerCount = ds->GetLayerCount();
+    int layerCount = layerName.empty() ? ds->GetLayerCount() : 1;
     for (int li = 0; li < layerCount; li++) {
-        OGRLayer *layer = ds->GetLayer(li);
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(li) : ds->GetLayerByName(layerName.c_str());
         if (layer == nullptr) continue;
         // bForce=TRUE 强制精确计数（部分驱动的近似值不可靠）
         GIntBig c = layer->GetFeatureCount(TRUE);
@@ -720,9 +746,51 @@ namespace {
  * 仅修改现有字段值，不支持新增字段/修改几何。dwg 等只读驱动 GDALOpenEx(GDAL_OF_UPDATE) 会失败，
  * 返回 false 由上层提示。keys/values 长度必须一致。
  */
+static bool setFeatureFieldFromText(OGRFeature *feature, int index, const std::string &value) {
+    OGRFieldDefn *field = feature->GetDefnRef()->GetFieldDefn(index);
+    if (field == nullptr) return false;
+    const OGRFieldType type = field->GetType();
+    if (value.empty() && (type == OFTInteger || type == OFTInteger64 || type == OFTReal)) {
+        feature->SetFieldNull(index);
+        return true;
+    }
+
+    errno = 0;
+    char *end = nullptr;
+    switch (type) {
+        case OFTInteger: {
+            const long parsed = std::strtol(value.c_str(), &end, 10);
+            if (errno == ERANGE || end == value.c_str() || *end != '\0' ||
+                parsed < std::numeric_limits<int>::min() || parsed > std::numeric_limits<int>::max()) {
+                return false;
+            }
+            feature->SetField(index, static_cast<int>(parsed));
+            return true;
+        }
+        case OFTInteger64: {
+            const long long parsed = std::strtoll(value.c_str(), &end, 10);
+            if (errno == ERANGE || end == value.c_str() || *end != '\0') return false;
+            feature->SetField(index, static_cast<GIntBig>(parsed));
+            return true;
+        }
+        case OFTReal: {
+            const double parsed = std::strtod(value.c_str(), &end);
+            if (errno == ERANGE || end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+                return false;
+            }
+            feature->SetField(index, parsed);
+            return true;
+        }
+        default:
+            feature->SetField(index, value.c_str());
+            return true;
+    }
+}
+
 bool updateFeatureAttributes(const std::string &pathStr, long long featureId,
                              const std::vector<std::string> &keyList,
-                             const std::vector<std::string> &valueList) {
+                             const std::vector<std::string> &valueList,
+                             const std::string &layerName) {
     if (pathStr.empty() || featureId < 0) return false;
     if (keyList.empty() || keyList.size() != valueList.size()) return false;
 
@@ -737,14 +805,15 @@ bool updateFeatureAttributes(const std::string &pathStr, long long featureId,
     }
 
     bool updated = false;
-    int layerCount = ds->GetLayerCount();
+    int layerCount = layerName.empty() ? ds->GetLayerCount() : 1;
     for (int li = 0; li < layerCount && !updated; li++) {
-        OGRLayer *layer = ds->GetLayer(li);
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(li) : ds->GetLayerByName(layerName.c_str());
         if (layer == nullptr) continue;
         OGRFeature *feature = layer->GetFeature((GIntBig) featureId);
         if (feature == nullptr) continue;
 
         bool hasAnyField = false;
+        bool valid = true;
         OGRFeatureDefn *defn = layer->GetLayerDefn();
         if (defn != nullptr) {
             for (size_t i = 0; i < keyList.size(); i++) {
@@ -752,13 +821,17 @@ bool updateFeatureAttributes(const std::string &pathStr, long long featureId,
                 int idx = defn->GetFieldIndex(keyList[i].c_str());
                 if (idx < 0) continue;
                 hasAnyField = true;
-                feature->SetField(idx, valueList[i].c_str());
+                if (!setFeatureFieldFromText(feature, idx, valueList[i])) {
+                    valid = false;
+                    LOGW("updateAttributes: 字段[%s]的值[%s]与字段类型不匹配",
+                         keyList[i].c_str(), valueList[i].c_str());
+                    break;
+                }
             }
         }
-        if (hasAnyField && layer->SetFeature(feature) == OGRERR_NONE) {
-            updated = true;
-        }
+        if (hasAnyField && valid && layer->SetFeature(feature) == OGRERR_NONE) updated = true;
         OGRFeature::DestroyFeature(feature);
+        if (hasAnyField && !valid) break;
     }
 
     GDALClose(ds);
@@ -779,7 +852,8 @@ bool updateFeatureAttributes(const std::string &pathStr, long long featureId,
  * shp 经 .shx 随机读 seek ~1-3ms，gpkg 经 SQLite 主键 B-tree seek 同量级；
  * KML/DXF 首次仍需整文件解析（弹层先行异步回填兜住感知），第二次起命中句柄缓存为毫秒级。
  */
-std::string getFeatureAttributes(const std::string &pathStr, long long featureId) {
+std::string getFeatureAttributes(const std::string &pathStr, long long featureId,
+                                 const std::string &layerName) {
     if (pathStr.empty() || featureId < 0) return "";
     GDALAllRegister();
 
@@ -792,9 +866,9 @@ std::string getFeatureAttributes(const std::string &pathStr, long long featureId
 
     std::string out;
     bool found = false;
-    int layerCount = ds->GetLayerCount();
+    int layerCount = layerName.empty() ? ds->GetLayerCount() : 1;
     for (int li = 0; li < layerCount && !found; li++) {
-        OGRLayer *layer = ds->GetLayer(li);
+        OGRLayer *layer = layerName.empty() ? ds->GetLayer(li) : ds->GetLayerByName(layerName.c_str());
         if (layer == nullptr) continue;
         OGRFeature *feature = layer->GetFeature((GIntBig) featureId);
         if (feature == nullptr) continue;
@@ -810,6 +884,479 @@ std::string getFeatureAttributes(const std::string &pathStr, long long featureId
     LOGD("getFeatureAttributes fid=%lld cost=%ldms path=%s",
          (long long) featureId, elapsedMs(t0), pathStr.c_str());
     return out;
+}
+
+// ==================== 几何编辑（gdb/shp 分割/删除/合并） ====================
+// 口径见 doc/几何编辑功能方案_20261118.md：
+//   - 每个数据集进程生命周期内首次几何写前整份自动备份（gdb 整目录 / shp 文件族），备份失败拒绝写；
+//   - 运算在图层自身 SRS 下进行（分割线由 WGS84 转入），面积门禁不过不落库；
+//   - 分割：最大块留原 FID（属性不动），其余块复制属性新建；失败清理已建块；
+//   - 合并：保留 fidKeep 的 FID 与属性，删 fidRemove；删除失败回写旧几何；
+//   - shp 写后失效 .qix（下次 readVectorFeatures 自动重建），并失效属性句柄缓存。
+
+namespace {
+
+std::mutex gGeomBackupMtx;
+std::unordered_set<std::string> gGeomBackedUp;   // 本进程已备份过的数据集路径
+
+std::string geomErr(const char *msg) {
+    std::string out = "{\"ok\":false,\"error\":\"";
+    jsonEscape(out, msg);
+    out += "\"}";
+    return out;
+}
+
+bool geomIsDir(const std::string &p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool geomRemoveTree(const std::string &p) {
+    struct stat st{};
+    if (stat(p.c_str(), &st) != 0) return true;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(p.c_str());
+        if (d == nullptr) return false;
+        bool ok = true;
+        struct dirent *e;
+        while ((e = readdir(d)) != nullptr) {
+            const std::string name = e->d_name;
+            if (name == "." || name == "..") continue;
+            if (!geomRemoveTree(p + "/" + name)) ok = false;
+        }
+        closedir(d);
+        return ok && rmdir(p.c_str()) == 0;
+    }
+    return unlink(p.c_str()) == 0;
+}
+
+bool geomCopyFile(const std::string &src, const std::string &dst) {
+    FILE *in = fopen(src.c_str(), "rb");
+    if (in == nullptr) return false;
+    FILE *out = fopen(dst.c_str(), "wb");
+    if (out == nullptr) { fclose(in); return false; }
+    char buf[65536];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+    }
+    fclose(in);
+    fclose(out);
+    return ok;
+}
+
+bool geomCopyTree(const std::string &src, const std::string &dst) {
+    if (!geomIsDir(src)) return geomCopyFile(src, dst);
+    if (mkdir(dst.c_str(), 0755) != 0) return false;
+    DIR *d = opendir(src.c_str());
+    if (d == nullptr) return false;
+    bool ok = true;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        if (!geomCopyTree(src + "/" + name, dst + "/" + name)) ok = false;
+    }
+    closedir(d);
+    return ok;
+}
+
+/// 备份目标目录名：<数据集基名>.<路径哈希8位>.bak（固定名 → 天然滚动保留最新 1 份）
+std::string geomBackupDest(const std::string &path, const std::string &backupDir) {
+    const size_t slash = path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    char hash[16];
+    snprintf(hash, sizeof(hash), "%08zx", std::hash<std::string>{}(path));
+    return backupDir + "/" + base + "." + hash + ".bak";
+}
+
+/// 首次几何写前整份备份；已备份过直接放行。失败写出 err 并返回 false（调用方必须拒绝写）。
+bool ensureGeomBackup(const std::string &path, const std::string &backupDir, std::string &err) {
+    std::lock_guard<std::mutex> lk(gGeomBackupMtx);
+    if (gGeomBackedUp.count(path) > 0) return true;
+    if (backupDir.empty()) { err = "未指定备份目录，拒绝写入"; return false; }
+    if (mkdir(backupDir.c_str(), 0755) != 0 && !geomIsDir(backupDir)) {
+        err = "备份目录创建失败";
+        return false;
+    }
+    const std::string dest = geomBackupDest(path, backupDir);
+    if (!geomRemoveTree(dest)) { err = "旧备份清理失败"; return false; }
+
+    bool ok;
+    if (geomIsDir(path)) {
+        // gdb：整目录拷贝
+        ok = geomCopyTree(path, dest);
+    } else {
+        // shp：同基名文件族（.shp/.shx/.dbf/.prj/.qix/.cpg/…）整拷
+        const size_t slash = path.find_last_of("/\\");
+        const std::string dir = (slash == std::string::npos) ? "." : path.substr(0, slash);
+        const std::string file = (slash == std::string::npos) ? path : path.substr(slash + 1);
+        const size_t dot = file.find_last_of('.');
+        const std::string stem = (dot == std::string::npos) ? file : file.substr(0, dot);
+        ok = mkdir(dest.c_str(), 0755) == 0;
+        DIR *d = ok ? opendir(dir.c_str()) : nullptr;
+        if (d == nullptr) ok = false;
+        if (ok) {
+            struct dirent *e;
+            while ((e = readdir(d)) != nullptr) {
+                const std::string name = e->d_name;
+                if (name.compare(0, stem.size() + 1, stem + ".") != 0) continue;
+                const std::string src = dir + "/" + name;
+                if (geomIsDir(src)) continue;
+                if (!geomCopyFile(src, dest + "/" + name)) ok = false;
+            }
+            closedir(d);
+        }
+    }
+    if (!ok) {
+        geomRemoveTree(dest);
+        err = "数据备份失败，拒绝写入";
+        return false;
+    }
+    gGeomBackedUp.insert(path);
+    LOGI("几何编辑前备份完成: %s -> %s", path.c_str(), dest.c_str());
+    return true;
+}
+
+/// shp 写后失效 .qix 空间索引（readVectorFeatures 检测缺失会自动重建）
+void geomInvalidateQix(const std::string &path) {
+    if (path.size() > 4) {
+        std::string ext = path.substr(path.size() - 4);
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        if (ext == ".shp") {
+            const std::string qix = path.substr(0, path.size() - 4) + ".qix";
+            unlink(qix.c_str());
+        }
+    }
+}
+
+/// 几何编辑统一收尾：失效属性句柄缓存 + shp 索引
+void geomEditEpilogue(const std::string &path) {
+    geomInvalidateQix(path);
+    std::lock_guard<std::mutex> lk(gAttrCacheMtx);
+    attrCacheErase(path);
+}
+
+/// 临时几何回收站（RAII，早退分支不漏）
+struct GeomTrash {
+    std::vector<OGRGeometry *> v;
+    ~GeomTrash() { for (auto *g: v) OGRGeometryFactory::destroyGeometry(g); }
+    OGRGeometry *add(OGRGeometry *g) { if (g != nullptr) v.push_back(g); return g; }
+};
+
+bool geomIsPolygon(const OGRGeometry *g) {
+    if (g == nullptr) return false;
+    const OGRwkbGeometryType t = wkbFlatten(g->getGeometryType());
+    return t == wkbPolygon || t == wkbMultiPolygon || t == wkbCurvePolygon || t == wkbMultiSurface;
+}
+
+/// 打开更新数据集 + 指定图层；失败写出 err。
+/// 空层名沿用读路径口径：单层数据源（shp 等）取首层；多层数据源必须显式指名（避免跨层 FID 碰撞）。
+GDALDataset *geomEditOpen(const std::string &path, const std::string &layerName,
+                          OGRLayer *&layer, std::string &err) {
+    layer = nullptr;
+    GDALDataset *ds = (GDALDataset *) GDALOpenEx(path.c_str(), GDAL_OF_VECTOR | GDAL_OF_UPDATE,
+                                                 nullptr, nullptr, nullptr);
+    if (ds == nullptr) { err = "无法以更新模式打开数据源（格式可能只读）"; return nullptr; }
+    if (layerName.empty()) {
+        if (ds->GetLayerCount() == 1) {
+            layer = ds->GetLayer(0);
+        } else {
+            err = "数据源含多个图层，需指定图层名"; GDALClose(ds); return nullptr;
+        }
+    } else {
+        layer = ds->GetLayerByName(layerName.c_str());
+    }
+    if (layer == nullptr) { err = "图层不存在"; GDALClose(ds); return nullptr; }
+    return ds;
+}
+
+} // namespace
+
+std::string deleteVectorFeature(const std::string &path, long long featureId,
+                                const std::string &layerName, const std::string &backupDir) {
+    if (path.empty() || featureId < 0) return geomErr("参数无效");
+    GDALAllRegister();
+    std::string err;
+    if (!ensureGeomBackup(path, backupDir, err)) return geomErr(err.c_str());
+    OGRLayer *layer = nullptr;
+    GDALDataset *ds = geomEditOpen(path, layerName, layer, err);
+    if (ds == nullptr) return geomErr(err.c_str());
+
+    OGRFeature *feature = layer->GetFeature((GIntBig) featureId);
+    if (feature == nullptr) { GDALClose(ds); return geomErr("要素不存在"); }
+    OGRFeature::DestroyFeature(feature);
+
+    const OGRErr delErr = layer->DeleteFeature((GIntBig) featureId);
+    GDALClose(ds);
+    if (delErr != OGRERR_NONE) return geomErr("删除要素失败（驱动不支持或写入被拒）");
+    geomEditEpilogue(path);
+    return "{\"ok\":true}";
+}
+
+std::string splitPolygonByLine(const std::string &path, long long featureId,
+                               const std::string &lineWktWgs84, const std::string &layerName,
+                               const std::string &backupDir) {
+    if (path.empty() || featureId < 0 || lineWktWgs84.empty()) return geomErr("参数无效");
+    GDALAllRegister();
+    std::string err;
+    if (!ensureGeomBackup(path, backupDir, err)) return geomErr(err.c_str());
+    OGRLayer *layer = nullptr;
+    GDALDataset *ds = geomEditOpen(path, layerName, layer, err);
+    if (ds == nullptr) return geomErr(err.c_str());
+
+    GeomTrash trash;
+    std::string result;
+    do {
+        OGRFeature *feature = layer->GetFeature((GIntBig) featureId);
+        if (feature == nullptr) { result = geomErr("要素不存在"); break; }
+        OGRGeometry *poly = feature->GetGeometryRef() != nullptr
+                                ? trash.add(feature->GetGeometryRef()->clone()) : nullptr;
+        if (!geomIsPolygon(poly)) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("该要素不是面图斑，无法分割");
+            break;
+        }
+
+        // 分割线：WGS84 WKT → 图层 SRS
+        OGRGeometry *rawLine = nullptr;
+        const char *wkt = lineWktWgs84.c_str();
+        if (OGRGeometryFactory::createFromWkt(&wkt, nullptr, &rawLine) != OGRERR_NONE ||
+            rawLine == nullptr) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("分割线解析失败");
+            break;
+        }
+        trash.add(rawLine);
+        OGRLineString *line = nullptr;
+        if (wkbFlatten(rawLine->getGeometryType()) == wkbLineString) {
+            line = static_cast<OGRLineString *>(rawLine);
+        } else if (wkbFlatten(rawLine->getGeometryType()) == wkbMultiLineString) {
+            auto *mls = static_cast<OGRGeometryCollection *>(rawLine);
+            if (mls->getNumGeometries() == 1) {
+                line = static_cast<OGRLineString *>(mls->getGeometryRef(0));
+            }
+        }
+        if (line == nullptr || line->getNumPoints() < 2) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("分割线须为至少两个点的单条折线");
+            break;
+        }
+        OGRSpatialReference *srcRef = resolveSourceSrs(path.c_str(), layer);
+        if (srcRef != nullptr) {
+            OGRSpatialReference wgsRef;
+            wgsRef.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+            wgsRef.SetWellKnownGeogCS("WGS84");
+            OGRCoordinateTransformation *ct = OGRCreateCoordinateTransformation(&wgsRef, srcRef);
+            if (ct == nullptr) {
+                const bool geographic = srcRef->IsGeographic() != 0;
+                srcRef->Release();
+                OGRFeature::DestroyFeature(feature);
+                if (!geographic) { result = geomErr("坐标变换失败（proj.db 未配置？）"); break; }
+                // 地理坐标系（如 CGCS2000 经纬度）与 WGS84 同基准近似，免变换继续
+            } else {
+                line->transform(ct);
+                OGRCoordinateTransformation::DestroyCT(ct);
+                srcRef->Release();
+            }
+        }
+
+        // 首末段沿方向延长一个包络对角线，保证贯穿
+        OGREnvelope env;
+        poly->getEnvelope(&env);
+        const double diag = std::sqrt((env.MaxX - env.MinX) * (env.MaxX - env.MinX) +
+                                      (env.MaxY - env.MinY) * (env.MaxY - env.MinY));
+        if (diag <= 0) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("图斑包络退化，无法分割");
+            break;
+        }
+        const int n = line->getNumPoints();
+        double dx = line->getX(0) - line->getX(1), dy = line->getY(0) - line->getY(1);
+        double len = std::sqrt(dx * dx + dy * dy);
+        if (len > 0) line->setPoint(0, line->getX(0) + dx / len * diag, line->getY(0) + dy / len * diag);
+        dx = line->getX(n - 1) - line->getX(n - 2);
+        dy = line->getY(n - 1) - line->getY(n - 2);
+        len = std::sqrt(dx * dx + dy * dy);
+        if (len > 0) line->setPoint(n - 1, line->getX(n - 1) + dx / len * diag,
+                                    line->getY(n - 1) + dy / len * diag);
+
+        // 边界 ∪ 分割线 → 节点化 → 提取面 → 只留落在原图斑内的块
+        OGRGeometry *boundary = trash.add(poly->Boundary());
+        OGRGeometry *noded = boundary != nullptr ? trash.add(boundary->Union(line)) : nullptr;
+        OGRGeometry *coll = noded != nullptr ? trash.add(noded->Polygonize()) : nullptr;
+        if (coll == nullptr) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("几何运算失败（GEOS 不可用或几何无效）");
+            break;
+        }
+        const double origArea = OGR_G_Area(poly);
+        OGRGeometryCollection *pieceColl = nullptr;
+        const OGRwkbGeometryType collType = wkbFlatten(coll->getGeometryType());
+        if (collType == wkbGeometryCollection || collType == wkbMultiPolygon) {
+            pieceColl = static_cast<OGRGeometryCollection *>(coll);
+        }
+        const int pieceCount = pieceColl != nullptr ? pieceColl->getNumGeometries() : 1;
+        std::vector<OGRGeometry *> pieces;
+        for (int i = 0; i < pieceCount; i++) {
+            OGRGeometry *piece = pieceColl != nullptr ? pieceColl->getGeometryRef(i) : coll;
+            if (!geomIsPolygon(piece) || OGR_G_Area(piece) <= 0) continue;
+            OGRGeometry *pt = static_cast<OGRGeometry *>(OGR_G_PointOnSurface(piece));
+            const bool inside = pt != nullptr && poly->Contains(pt) != 0;
+            OGRGeometryFactory::destroyGeometry(pt);
+            if (inside) pieces.push_back(trash.add(piece->clone()));
+        }
+        if (pieces.size() < 2) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("分割线未贯穿图斑，未产生分割");
+            break;
+        }
+        // 门禁：每块有效 + 面积闭合（Σ块 ≈ 原斑，相对容差 1e-6）
+        double sumArea = 0;
+        bool gateOk = true;
+        for (auto *&piece: pieces) {
+            if (!piece->IsValid()) {
+                OGRGeometry *fixed = piece->MakeValid();
+                if (fixed == nullptr || !fixed->IsValid() || !geomIsPolygon(fixed)) {
+                    OGRGeometryFactory::destroyGeometry(fixed);
+                    gateOk = false;
+                    break;
+                }
+                // 旧件仍在回收站里统一销毁，此处只换指针，避免双重释放
+                piece = trash.add(fixed);
+            }
+            sumArea += OGR_G_Area(piece);
+        }
+        if (!gateOk || origArea <= 0 || std::fabs(sumArea - origArea) > 1e-6 * origArea) {
+            OGRFeature::DestroyFeature(feature);
+            result = geomErr("分割结果未通过面积闭合门禁，已放弃写入");
+            break;
+        }
+        std::sort(pieces.begin(), pieces.end(),
+                  [](OGRGeometry *a, OGRGeometry *b) { return OGR_G_Area(a) > OGR_G_Area(b); });
+
+        // 落库：先建小块（复制原要素全部属性），再改原 FID 为最大块；任一步失败清理已建块
+        std::vector<GIntBig> newFids;
+        bool writeOk = true;
+        for (size_t i = 1; i < pieces.size() && writeOk; i++) {
+            OGRFeature *nf = OGRFeature::CreateFeature(layer->GetLayerDefn());
+            nf->SetFrom(feature);
+            nf->SetGeometry(pieces[i]);
+            if (layer->CreateFeature(nf) != OGRERR_NONE) writeOk = false;
+            else newFids.push_back(nf->GetFID());
+            OGRFeature::DestroyFeature(nf);
+        }
+        if (writeOk) {
+            feature->SetGeometry(pieces[0]);
+            if (layer->SetFeature(feature) != OGRERR_NONE) writeOk = false;
+        }
+        OGRFeature::DestroyFeature(feature);
+        if (!writeOk) {
+            for (GIntBig fid: newFids) {
+                const OGRErr rollbackErr = layer->DeleteFeature(fid);
+                (void) rollbackErr;
+            }
+            result = geomErr("分割写入失败，已回滚新增图斑");
+            break;
+        }
+        std::string out = "{\"ok\":true,\"count\":";
+        out += std::to_string(pieces.size());
+        out += ",\"newFids\":[";
+        for (size_t i = 0; i < newFids.size(); i++) {
+            if (i > 0) out += ",";
+            out += std::to_string((long long) newFids[i]);
+        }
+        out += "]}";
+        result = out;
+    } while (false);
+
+    GDALClose(ds);
+    if (result.compare(0, 10, "{\"ok\":true") == 0) geomEditEpilogue(path);
+    return result;
+}
+
+std::string mergeVectorFeatures(const std::string &path, long long fidKeep, long long fidRemove,
+                                const std::string &layerName, const std::string &backupDir) {
+    if (path.empty() || fidKeep < 0 || fidRemove < 0 || fidKeep == fidRemove) return geomErr("参数无效");
+    GDALAllRegister();
+    std::string err;
+    if (!ensureGeomBackup(path, backupDir, err)) return geomErr(err.c_str());
+    OGRLayer *layer = nullptr;
+    GDALDataset *ds = geomEditOpen(path, layerName, layer, err);
+    if (ds == nullptr) return geomErr(err.c_str());
+
+    GeomTrash trash;
+    std::string result;
+    do {
+        OGRFeature *featA = layer->GetFeature((GIntBig) fidKeep);
+        OGRFeature *featB = layer->GetFeature((GIntBig) fidRemove);
+        if (featA == nullptr || featB == nullptr) {
+            OGRFeature::DestroyFeature(featA);
+            OGRFeature::DestroyFeature(featB);
+            result = geomErr("要素不存在");
+            break;
+        }
+        OGRGeometry *geomA = featA->GetGeometryRef() != nullptr
+                                 ? trash.add(featA->GetGeometryRef()->clone()) : nullptr;
+        OGRGeometry *geomB = featB->GetGeometryRef() != nullptr
+                                 ? trash.add(featB->GetGeometryRef()->clone()) : nullptr;
+        if (!geomIsPolygon(geomA) || !geomIsPolygon(geomB)) {
+            OGRFeature::DestroyFeature(featA);
+            OGRFeature::DestroyFeature(featB);
+            result = geomErr("合并仅限面图斑");
+            break;
+        }
+        OGRGeometry *uni = trash.add(geomA->Union(geomB));
+        if (uni == nullptr || !geomIsPolygon(uni)) {
+            OGRFeature::DestroyFeature(featA);
+            OGRFeature::DestroyFeature(featB);
+            result = geomErr("几何运算失败（GEOS 不可用或几何无效）");
+            break;
+        }
+        if (!uni->IsValid()) {
+            OGRGeometry *fixed = trash.add(uni->MakeValid());
+            if (fixed == nullptr || !fixed->IsValid() || !geomIsPolygon(fixed)) {
+                OGRFeature::DestroyFeature(featA);
+                OGRFeature::DestroyFeature(featB);
+                result = geomErr("合并结果几何无效，已放弃写入");
+                break;
+            }
+            uni = fixed;
+        }
+        const double areaA = OGR_G_Area(geomA), areaB = OGR_G_Area(geomB);
+        if (OGR_G_Area(uni) + 1e-9 < std::max(areaA, areaB)) {
+            OGRFeature::DestroyFeature(featA);
+            OGRFeature::DestroyFeature(featB);
+            result = geomErr("合并结果未通过面积门禁，已放弃写入");
+            break;
+        }
+        // 保留 A 的 FID 与属性；B 删除失败则回写 A 旧几何
+        OGRGeometry *oldA = trash.add(geomA->clone());
+        featA->SetGeometry(uni);
+        if (layer->SetFeature(featA) != OGRERR_NONE) {
+            OGRFeature::DestroyFeature(featA);
+            OGRFeature::DestroyFeature(featB);
+            result = geomErr("合并写入失败");
+            break;
+        }
+        if (layer->DeleteFeature((GIntBig) fidRemove) != OGRERR_NONE) {
+            featA->SetGeometry(oldA);
+            const OGRErr rollbackErr = layer->SetFeature(featA);
+            (void) rollbackErr;
+            OGRFeature::DestroyFeature(featA);
+            OGRFeature::DestroyFeature(featB);
+            result = geomErr("删除被合并图斑失败，已回滚");
+            break;
+        }
+        OGRFeature::DestroyFeature(featA);
+        OGRFeature::DestroyFeature(featB);
+        result = "{\"ok\":true}";
+    } while (false);
+
+    GDALClose(ds);
+    if (result == "{\"ok\":true}") geomEditEpilogue(path);
+    return result;
 }
 
 } // namespace gcbridge
@@ -835,13 +1382,22 @@ static std::vector<std::string> JStringArrayToVector(JNIEnv *env, jobjectArray a
     return out;
 }
 
+static std::string jniOptionalString(JNIEnv *env, jstring value) {
+    if (value == nullptr) return "";
+    const char *chars = env->GetStringUTFChars(value, nullptr);
+    if (chars == nullptr) return "";
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_zys_globecore_NativeVector_readVectorFeatures(
         JNIEnv *env, jobject /*thiz*/, jstring path,
         jdouble minLon, jdouble minLat, jdouble maxLon, jdouble maxLat,
         jboolean includeAllFields, jstring labelField,
-        jboolean simplifyGeometry, jdouble simplifyTolerance) {
+        jboolean simplifyGeometry, jdouble simplifyTolerance, jstring layerName) {
 
     if (path == nullptr) return nullptr;
     const char *p = env->GetStringUTFChars(path, nullptr);
@@ -865,7 +1421,7 @@ Java_com_zys_globecore_NativeVector_readVectorFeatures(
 
     std::string json = gcbridge::readVectorFeatures(pathStr, minLon, minLat, maxLon, maxLat,
                                                     hasFilter, includeAll, labelFieldStr,
-                                                    simplify, simplifyTol);
+                                                    simplify, simplifyTol, jniOptionalString(env, layerName));
     if (json.empty()) return nullptr;
     return env->NewStringUTF(json.c_str());
 }
@@ -893,21 +1449,21 @@ Java_com_zys_globecore_NativeVector_queryVectorFeatures(
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_zys_globecore_NativeVector_countVectorFeatures(
-        JNIEnv *env, jobject /*thiz*/, jstring path) {
+        JNIEnv *env, jobject /*thiz*/, jstring path, jstring layerName) {
 
     if (path == nullptr) return -1;
     const char *p = env->GetStringUTFChars(path, nullptr);
     if (p == nullptr) return -1;
     const std::string pathStr(p);
     env->ReleaseStringUTFChars(path, p);
-    return (jint) gcbridge::countVectorFeatures(pathStr);
+    return (jint) gcbridge::countVectorFeatures(pathStr, jniOptionalString(env, layerName));
 }
 
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_zys_globecore_NativeVector_updateFeatureAttributes(
         JNIEnv *env, jobject /*thiz*/, jstring path, jlong featureId,
-        jobjectArray keys, jobjectArray values) {
+        jobjectArray keys, jobjectArray values, jstring layerName) {
 
     if (path == nullptr || featureId < 0 || keys == nullptr || values == nullptr) return JNI_FALSE;
     const char *p = env->GetStringUTFChars(path, nullptr);
@@ -916,22 +1472,77 @@ Java_com_zys_globecore_NativeVector_updateFeatureAttributes(
     env->ReleaseStringUTFChars(path, p);
     std::vector<std::string> keyList = JStringArrayToVector(env, keys);
     std::vector<std::string> valueList = JStringArrayToVector(env, values);
-    return gcbridge::updateFeatureAttributes(pathStr, (long long) featureId, keyList, valueList)
+    return gcbridge::updateFeatureAttributes(pathStr, (long long) featureId, keyList, valueList,
+                                             jniOptionalString(env, layerName))
                ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_zys_globecore_NativeVector_getFeatureAttributes(
-        JNIEnv *env, jobject /*thiz*/, jstring path, jlong featureId) {
+        JNIEnv *env, jobject /*thiz*/, jstring path, jlong featureId, jstring layerName) {
 
     if (path == nullptr || featureId < 0) return nullptr;
     const char *p = env->GetStringUTFChars(path, nullptr);
     if (p == nullptr) return nullptr;
     const std::string pathStr(p);
     env->ReleaseStringUTFChars(path, p);
-    std::string json = gcbridge::getFeatureAttributes(pathStr, (long long) featureId);
+    std::string json = gcbridge::getFeatureAttributes(pathStr, (long long) featureId,
+                                                      jniOptionalString(env, layerName));
     if (json.empty()) return nullptr;
+    return env->NewStringUTF(json.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_zys_globecore_NativeVector_deleteVectorFeature(
+        JNIEnv *env, jobject /*thiz*/, jstring path, jlong featureId,
+        jstring layerName, jstring backupDir) {
+
+    if (path == nullptr || featureId < 0) return nullptr;
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return nullptr;
+    const std::string pathStr(p);
+    env->ReleaseStringUTFChars(path, p);
+    std::string json = gcbridge::deleteVectorFeature(pathStr, (long long) featureId,
+                                                     jniOptionalString(env, layerName),
+                                                     jniOptionalString(env, backupDir));
+    return env->NewStringUTF(json.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_zys_globecore_NativeVector_splitPolygonByLine(
+        JNIEnv *env, jobject /*thiz*/, jstring path, jlong featureId,
+        jstring lineWkt, jstring layerName, jstring backupDir) {
+
+    if (path == nullptr || featureId < 0 || lineWkt == nullptr) return nullptr;
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return nullptr;
+    const std::string pathStr(p);
+    env->ReleaseStringUTFChars(path, p);
+    std::string json = gcbridge::splitPolygonByLine(pathStr, (long long) featureId,
+                                                    jniOptionalString(env, lineWkt),
+                                                    jniOptionalString(env, layerName),
+                                                    jniOptionalString(env, backupDir));
+    return env->NewStringUTF(json.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_zys_globecore_NativeVector_mergeVectorFeatures(
+        JNIEnv *env, jobject /*thiz*/, jstring path, jlong fidKeep, jlong fidRemove,
+        jstring layerName, jstring backupDir) {
+
+    if (path == nullptr || fidKeep < 0 || fidRemove < 0) return nullptr;
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    if (p == nullptr) return nullptr;
+    const std::string pathStr(p);
+    env->ReleaseStringUTFChars(path, p);
+    std::string json = gcbridge::mergeVectorFeatures(pathStr, (long long) fidKeep,
+                                                     (long long) fidRemove,
+                                                     jniOptionalString(env, layerName),
+                                                     jniOptionalString(env, backupDir));
     return env->NewStringUTF(json.c_str());
 }
 

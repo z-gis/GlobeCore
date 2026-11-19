@@ -33,6 +33,28 @@ export enum ViewMode {
   THREE_D = 1,
 }
 
+/**
+ * 矢量图层级元数据（B1-a，对应 Android VectorLayerMeta.kt）：由 [NativeMapView.vectorLayerMeta] 返回，
+ * 取自 native 已构建的渲染几何（零额外 GDAL 打开），供宿主写回文档缓存免冷启动重开文件。
+ */
+export class VectorLayerMeta {
+  /** 几何类型：0=空/未知 1=点 2=线 3=面 4=混合 */
+  geomType: number;
+  /** 数据全量要素总数；-1=本次未能确定（屏幕过滤重载取不到驱动计数），宿主应沿用旧缓存 */
+  featureCount: number;
+  /** 是否有有效全量四至（false 时 extent 无意义） */
+  hasExtent: boolean;
+  /** 数据全量 WGS84 四至 [minLon, minLat, maxLon, maxLat] */
+  extent: number[];
+
+  constructor(geomType: number, featureCount: number, hasExtent: boolean, extent: number[]) {
+    this.geomType = geomType;
+    this.featureCount = featureCount;
+    this.hasExtent = hasExtent;
+    this.extent = extent;
+  }
+}
+
 /** XComponent 实例 id 自增序列（模块级）：为每个 NativeMapView 生成唯一 id，满足官方 id 唯一性约束 */
 let g_xcIdSeq: number = 0;
 
@@ -300,11 +322,13 @@ export struct NativeMapView {
    * 添加矢量图层（shp/kml/kmz/dwg/dxf 等 OGR 可读格式）：native 直接读文件、重投影 WGS84、
    * earcut 剖分并异步上传 VBO；绘制在底图之上、注记 overlay 之下。样式由 [VectorStyle] 承载；
    * iconArgb 非空时（w/h 配套）为 ARGB 像素图标 billboard，为空点要素回退固定圆。
-   * extent 非空时按该范围只加载屏内要素；maxFeatures≤0 取 native 硬上限。返回图层 index，失败 -1。
+   * extent 非空时按该范围只加载屏内要素；maxFeatures≤0 取 native 硬上限。
+   * layerName 指定多图层数据集内的要素类，空串保持旧版默认行为。返回图层 index，失败 -1。
    */
   addVectorLayer(path: string, style: VectorStyle,
     iconArgb: number[] | undefined = undefined, iconW: number = 0, iconH: number = 0,
-    extent: VectorExtent | undefined = undefined, maxFeatures: number = 0): number {
+    extent: VectorExtent | undefined = undefined, maxFeatures: number = 0,
+    layerName: string = ''): number {
     const index = NativeLib.nativeAddVectorLayer(this.nativeHandle, path,
       style.fillColor, style.outlineColor, style.outlineWidth,
       style.lineColor, style.lineWidth, style.pointColor, style.pointRadiusDp,
@@ -318,7 +342,7 @@ export struct NativeMapView {
       extent !== undefined && extent !== null ? extent.minLat : 0.0,
       extent !== undefined && extent !== null ? extent.maxLon : 0.0,
       extent !== undefined && extent !== null ? extent.maxLat : 0.0,
-      maxFeatures);
+      maxFeatures, layerName);
     this.requestRender();
     return index;
   }
@@ -357,6 +381,29 @@ export struct NativeMapView {
   setVectorMinLevel(index: number, minLevel: number): void {
     NativeLib.nativeSetVectorMinLevel(this.nativeHandle, index, minLevel);
     this.requestRender();
+  }
+
+  /**
+   * 设置矢量层压盖序（顺序方案A）：order 为宿主 doc 数组位置（「列表顶=最上层」由宿主换算后下发）。
+   * native 全部矢量绘制/拾取 pass 按 (isOverlay, drawOrder, index) 排序遍历；容器不物理重排 → index 稳定、
+   * 墓碑与 key→index 映射不受影响，叠加层恒置顶。越界忽略、值未变不重绘（sync 尾循环可全量幂等下发）。
+   */
+  setVectorLayerOrder(index: number, order: number): void {
+    NativeLib.nativeSetVectorLayerOrder(this.nativeHandle, index, order);
+  }
+
+  /**
+   * 取图层级元数据（几何类型/全量要素数/数据全量 WGS84 四至）：来自 native 读取链，零额外 GDAL 打开。
+   * 几何尚未被 GL 线程接管（含隐藏/级别不足层首载）或 index 越界返回 undefined，宿主下次 sync 再取。
+   * 各项仍可能未知（featureCount=-1 / hasExtent=false），宿主应沿用旧缓存。纯状态查询、不触发重绘。
+   */
+  vectorLayerMeta(index: number): VectorLayerMeta | undefined {
+    const m = NativeLib.nativeVectorLayerMeta(this.nativeHandle, index);
+    if (m === null || m.length < 7) {
+      return undefined;
+    }
+    return new VectorLayerMeta(Math.trunc(m[0]), Math.trunc(m[1]), m[2] !== 0,
+      [m[3], m[4], m[5], m[6]]);
   }
 
   /** 当前相机显示级别（与矢量级别可见性同口径）；句柄无效返回 0 */

@@ -56,6 +56,11 @@ add_library(proj STATIC IMPORTED)
 set_target_properties(proj PROPERTIES IMPORTED_LOCATION ${OHOS_LIBS_DIR}/libproj.a)
 add_library(gdal STATIC IMPORTED)
 set_target_properties(gdal PROPERTIES IMPORTED_LOCATION ${OHOS_LIBS_DIR}/libgdal.a)
+# GEOS：GDAL 几何运算（分割/合并）；geos_c 是 C API 壳，实体在 geos（C++ 核心），顺序不可换
+add_library(geos_c STATIC IMPORTED)
+set_target_properties(geos_c PROPERTIES IMPORTED_LOCATION ${OHOS_LIBS_DIR}/libgeos_c.a)
+add_library(geos STATIC IMPORTED)
+set_target_properties(geos PROPERTIES IMPORTED_LOCATION ${OHOS_LIBS_DIR}/libgeos.a)
 add_library(kmlbase STATIC IMPORTED)
 set_target_properties(kmlbase PROPERTIES IMPORTED_LOCATION ${OHOS_LIBS_DIR}/libkmlbase.a)
 add_library(kmldom STATIC IMPORTED)
@@ -137,6 +142,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         ${GLOBECORE_ENGINE_ROOT}/vector/MapboxStyle.cpp
         # 轻量 JSON 解析器（无外部依赖，递归下降）
         ${GLOBECORE_ENGINE_ROOT}/util/JsonParser.cpp
+        ${GLOBECORE_ENGINE_ROOT}/util/PngDecode.cpp
         # 栅格渲染器（GDAL 重投影即时生成瓦片 PNG）
         ${GLOBECORE_ENGINE_ROOT}/raster/RasterRenderer.cpp
         # OpenGL ES 渲染器、着色器、纹理、图片解码、字形图集
@@ -191,6 +197,8 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
         ${hilog-lib}
         curl
         gdal
+        geos_c
+        geos
         proj
         sqlite
         kmlengine

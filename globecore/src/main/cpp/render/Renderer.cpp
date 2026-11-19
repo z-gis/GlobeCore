@@ -161,10 +161,10 @@ void main() {
 }
 )GLSL";
 
-// 图标顶点：矢量点要素图标 billboard 用——顶点存「中心坐标 + 角点属性 (mx,my)∈[-1,1]」，
-// 着色器按 aPos + uOffset + aCorner*uHalf 展开四边形：uOffset 为图层 RTC 偏移、uHalf 为世界半尺寸
-// （像素半尺寸 × 世界单位/像素，每帧传）→ 屏幕固定尺寸；顶点不随相机变化，可常驻静态 VBO，
-// 免逐帧 CPU 重建 + glBufferData（原每帧逐层重建全部四边形顶点）。片元见 kIconFragmentSrc。
+// 图标顶点：矢量点要素图标 billboard 用——顶点存「中心坐标 + 角点偏移（像素，含 hotSpot 锚点）」，
+// 着色器按 aPos + uOffset + aCorner*uWorldPerPx 展开四边形：uOffset 为图层 RTC 偏移、uWorldPerPx 为
+// 世界单位/像素（每帧传）→ 屏幕固定尺寸；角点尺寸逐点烘焙（KML 逐要素 IconStyle scale），顶点不随相机
+// 变化，可常驻静态 VBO，免逐帧 CPU 重建 + glBufferData。片元见 kIconFragmentSrc。
 const char *const kIconVertexSrc = R"GLSL(
 attribute vec2 aPos;
 attribute vec2 aCorner;
@@ -172,11 +172,11 @@ attribute vec2 aTexCoord;
 attribute vec4 aColor;
 uniform mat4 uMvp;
 uniform vec2 uOffset;
-uniform vec2 uHalf;
+uniform float uWorldPerPx;
 varying vec2 vTexCoord;
 varying vec4 vColor;
 void main() {
-    vec2 p = aPos + uOffset + aCorner * uHalf;
+    vec2 p = aPos + uOffset + aCorner * uWorldPerPx;
     gl_Position = uMvp * vec4(p, 0.0, 1.0);
     vTexCoord = aTexCoord;
     vColor = aColor;
@@ -402,7 +402,7 @@ void main() {
 
 // ── P2.c 3D 点要素图标 billboard 顶点着色器（屏幕固定尺寸纹理四边形，投影驱动单管线）───
 // 与 globePoint 同源：同一 viewProjRtc 把 RTC 中心投影到 clip，再在屏幕像素空间按 corner 展开；
-// 仅多一条 uv 采样图标纹理。uHalfPx 为图标像素半宽/半高（各向异性），每帧逐层传 → 屏幕恒定尺寸。
+// 仅多一条 uv 采样图标纹理。aCorner 为逐点烘焙的像素偏移（含 KML IconStyle scale/hotSpot）→ 屏幕恒定尺寸。
 // 中心点在相机背后（w<=eps）无意义：整顶点丢到裁剪外。深度 zw 保留 → 开 GL_DEPTH_TEST 后背半球图标被地球剔除。
 const char *const kGlobeIconVertexSrc = R"GLSL(
 attribute vec3 aPos;
@@ -414,7 +414,6 @@ uniform mat4 uMvp;
 uniform vec3 uOffset;
 uniform vec3 uAnchor;
 uniform float uVecAlt;
-uniform vec2 uHalfPx;
 uniform vec2 uViewport;
 varying vec2 vTexCoord;
 varying vec4 vColor;
@@ -429,7 +428,7 @@ void main() {
         return;
     }
     vec2 pC = pCS.xy / pCS.w;
-    vec2 offsetNdc = aCorner * uHalfPx * (2.0 / uViewport);
+    vec2 offsetNdc = aCorner * (2.0 / uViewport);
     gl_Position.xy = pCS.w * (pC + offsetNdc);
     gl_Position.zw = pCS.zw;
     vTexCoord = aTexCoord;
@@ -958,6 +957,11 @@ void resetVectorUpload(VectorLayer &vl, bool del) {
     if (del && vl.iconVbo != 0) glDeleteBuffers(1, &vl.iconVbo);
     vl.iconVbo = 0;
     vl.iconVertexCount = 0;
+    // 图集 CPU 数据随几何接管/上下文重建一并重建（图标源可能已变；重建成本仅数十字节～KB 级）
+    vl.iconAtlasRgba.clear();
+    vl.iconAtlasW = 0;
+    vl.iconAtlasH = 0;
+    vl.iconAtlasEntries.clear();
     // P2.e 3D chunk 与 2D chunk 同生命周期：新几何接管 / 上下文重建 / 层销毁三条路径统一回收，
     // 游标与完成位重置，下帧据 geom 重新流式上传。del=false 仅放弃句柄（旧上下文失效时 glDelete
     // 无意义且可能误删同名对象）。
@@ -1085,7 +1089,7 @@ void Renderer::onSurfaceCreated() {
         ixUMvp_ = iconProgram_.uniformLocation("uMvp");
         ixUTexture_ = iconProgram_.uniformLocation("uTexture");
         ixUOffset_ = iconProgram_.uniformLocation("uOffset");
-        ixUHalf_ = iconProgram_.uniformLocation("uHalf");
+        ixUWorldPerPx_ = iconProgram_.uniformLocation("uWorldPerPx");
     }
 
     if (vboDynamic_ == 0) glGenBuffers(1, &vboDynamic_);
@@ -1197,7 +1201,6 @@ void Renderer::onSurfaceCreated() {
         giUOffset_ = globeIconProgram_.uniformLocation("uOffset");
         giUAnchor_ = globeIconProgram_.uniformLocation("uAnchor");
         giUVecAlt_ = globeIconProgram_.uniformLocation("uVecAlt");
-        giUHalfPx_ = globeIconProgram_.uniformLocation("uHalfPx");
         giUViewportPx_ = globeIconProgram_.uniformLocation("uViewport");
         giUTexture_ = globeIconProgram_.uniformLocation("uTexture");
     }
@@ -2160,23 +2163,25 @@ void Renderer::drawLocationMarker(double cwx, double cwy, double hw, const Matri
         iconHalfW = static_cast<float>(markerIconW_ * kMarkerIconScale * density * worldPerPx * 0.5);
         iconHalfH = static_cast<float>(markerIconH_ * kMarkerIconScale * density * worldPerPx * 0.5);
         if (iconHalfW <= 0.0f || iconHalfH <= 0.0f) goto drawBlueDot;
-        // 中心锚点四边形（与 drawVectorIcons 同口径：顶点存中心 + 角点属性，uHalf 每帧传尺寸；
+        // 中心锚点四边形（与 drawVectorIcons 同口径：顶点存中心 + 像素角点偏移，uWorldPerPx 每帧传；
         // 顶点色白=纯图标，v=0 图像顶行 → 正立）。定位标记仅单四边形，仍走动态 vboIcon_。
+        const float halfWpx = static_cast<float>(markerIconW_ * kMarkerIconScale * density * 0.5);
+        const float halfHpx = static_cast<float>(markerIconH_ * kMarkerIconScale * density * 0.5);
         std::vector<float> quad;
         quad.reserve(6 * kIconFloatsPerVertex);
-        pushIconVert(quad, cx, cy, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        pushIconVert(quad, cx, cy, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        pushIconVert(quad, cx, cy, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        pushIconVert(quad, cx, cy, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        pushIconVert(quad, cx, cy, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        pushIconVert(quad, cx, cy, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        pushIconVert(quad, cx, cy, -halfWpx, -halfHpx, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        pushIconVert(quad, cx, cy, halfWpx, -halfHpx, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        pushIconVert(quad, cx, cy, halfWpx, halfHpx, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        pushIconVert(quad, cx, cy, -halfWpx, -halfHpx, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        pushIconVert(quad, cx, cy, halfWpx, halfHpx, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        pushIconVert(quad, cx, cy, -halfWpx, halfHpx, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
         // 切换到 icon 程序绘制罗盘图标（纹理 × 白色 = 纯图标）
         glDisableVertexAttribArray(cAPos_);
         glDisableVertexAttribArray(cAColor_);
         iconProgram_.use();
         glUniformMatrix4fv(ixUMvp_, 1, GL_FALSE, ortho.data());
         glUniform2f(ixUOffset_, 0.0f, 0.0f); // 定位标记中心已烘焙相机相对坐标，无需 RTC 偏移
-        glUniform2f(ixUHalf_, iconHalfW, iconHalfH);
+        glUniform1f(ixUWorldPerPx_, static_cast<float>(worldPerPx));
         glActiveTexture(GL_TEXTURE0);
         glUniform1i(ixUTexture_, 0);
         markerIconTex_.bind();
@@ -2430,8 +2435,8 @@ std::pair<int, long long> Renderer::renderPickPass2D(double sxPx, double syPx) {
     glDisable(GL_BLEND); // 拾取 pass 不需混合：后绘要素直接覆盖前绘
 
     // 2) 逐可见矢量层以 PickID 着色器绘制（同 drawVectorLayers 可见/上传判据 + 绘制顺序）
-    for (size_t li = 0; li < vectorLayers_.size(); ++li) {
-        const VectorLayer &vl = *vectorLayers_[li];
+    for (int li : vectorDrawOrder(vectorLayers_)) {
+        const VectorLayer &vl = *vectorLayers_[static_cast<size_t>(li)];
         if (vl.dead || vl.noPick) continue;
         if (!vectorLayerShown(vl, camLevel)) continue;
         if (!vl.glReady || vl.geom.empty()) continue;
@@ -2517,8 +2522,8 @@ bool Renderer::drawVectorLayers(double cwx, double cwy, double hw, const Matrix4
     const GLsizei stride = kColorFloatsPerVertex * sizeof(float);    // 面填充/点：6 floats
     const GLsizei lineStride = kLineFloatsPerVertex * sizeof(float); // 线/描边：8 floats
 
-    for (size_t li = 0; li < vectorLayers_.size(); ++li) {
-        VectorLayer &vl = *vectorLayers_[li];
+    for (int li : vectorDrawOrder(vectorLayers_)) {
+        VectorLayer &vl = *vectorLayers_[static_cast<size_t>(li)];
         // 墓碑叠加层：在 GL 线程回收其 VBO/图标纹理/CPU 几何（JNI 线程不可安全释放 GL 资源），随后跳过。
         // 与 releaseVectorGl 同款释放口径，幂等：句柄已清零/纹理已失效时为空操作，可反复进入不重复删除。
         if (vl.dead) {
@@ -2614,13 +2619,16 @@ bool Renderer::drawVectorLayers(double cwx, double cwy, double hw, const Matrix4
         }
 
         // 4) 点要素：无图标层画屏幕固定圆（color 程序，复用 vboDynamic_，相对坐标 + uOffset，与定位标记同口径）；
-        // 有图标层由 drawVectorIcons 以 billboard 渲染，此处跳过避免圆与图标重叠。
+        // 有图标层由 drawVectorIcons 以 billboard 渲染，此处仅对「无可用图标」的点画圆兜底（KML 混合样式层）。
         // 批量口径：全部点展开为 GL_TRIANGLES 单缓冲，每层仅 1 次 glBufferData + 1 次 draw
         //（原逐点 fan.clear+上传+draw，2000 点≈2000 次上传/draw，是点层卡顿主因）。
         // 点数据量小、无独立 VBO（逐帧动态展开），保持「全部上传完成后才显」口径（原 glReady 门控等价）。
-        if (vl.glReady && vl.iconRgba.empty() && !vl.geom.pointCoords.empty() && viewportWidth_ > 0) {
+        const bool layerHasIcons = !vl.iconRgba.empty() || !vl.geom.icons.empty();
+        if (vl.glReady && !vl.geom.pointCoords.empty() && viewportWidth_ > 0) {
             const float radius = static_cast<float>(worldPerPx * vl.style.pointRadiusDp * nav_.displayDensity());
             if (radius > 0.0f) {
+                if (layerHasIcons) ensureIconAtlas(vl);
+                const float iconDensity = static_cast<float>(nav_.displayDensity());
                 // 单位圆顶点表（一次构建跨帧复用）：免每点每帧 cos/sin
                 static const std::vector<std::pair<float, float>> unitCircle = [] {
                     std::vector<std::pair<float, float>> pts;
@@ -2643,6 +2651,10 @@ bool Renderer::drawVectorLayers(double cwx, double cwy, double hw, const Matrix4
                 std::vector<float> tris;
                 tris.reserve(vl.geom.pointCoords.size() / 2 * kMarkerSegments * 3 * kColorFloatsPerVertex);
                 for (size_t i = 0; i + 1 < vl.geom.pointCoords.size(); i += 2) {
+                    if (layerHasIcons) {
+                        float l, r, u, d, u0, v0, u1, v1;
+                        if (iconQuadForPoint(vl, i / 2, iconDensity, l, r, u, d, u0, v0, u1, v1)) continue;
+                    }
                     const float px = vl.geom.pointCoords[i];
                     const float py = vl.geom.pointCoords[i + 1];
                     for (int s = 0; s < kMarkerSegments; ++s) {
@@ -2655,9 +2667,11 @@ bool Renderer::drawVectorLayers(double cwx, double cwy, double hw, const Matrix4
                                          vl.style.pointR, vl.style.pointG, vl.style.pointB, vl.style.pointA);
                     }
                 }
-                glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tris.size() * sizeof(float)),
-                             tris.data(), GL_DYNAMIC_DRAW);
-                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(tris.size() / kColorFloatsPerVertex));
+                if (!tris.empty()) {
+                    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tris.size() * sizeof(float)),
+                                 tris.data(), GL_DYNAMIC_DRAW);
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(tris.size() / kColorFloatsPerVertex));
+                }
                 glDisableVertexAttribArray(cAPos_);
                 glDisableVertexAttribArray(cAColor_);
             }
@@ -2757,8 +2771,8 @@ void Renderer::drawVectorLabels(double cwx, double cwy, double hw, const Matrix4
         {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f},
         {0.7071f, 0.7071f}, {-0.7071f, 0.7071f}, {0.7071f, -0.7071f}, {-0.7071f, -0.7071f},
     };
-    for (const auto &vlp : vectorLayers_) {
-        VectorLayer &vl = *vlp;
+    for (int vli : vectorDrawOrder(vectorLayers_)) {
+        VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
         if (!vectorLayerShown(vl, camLevel) || vl.geom.labels.empty()) continue;
         bool anyOutline = false;
         for (const auto &li : vl.geom.labels) if (li.outline) { anyOutline = true; break; }
@@ -2772,8 +2786,8 @@ void Renderer::drawVectorLabels(double cwx, double cwy, double hw, const Matrix4
 
     // Pass 2：文字主体（全部可见且有标注的层）
     std::vector<float> fillVerts;
-    for (const auto &vlp : vectorLayers_) {
-        VectorLayer &vl = *vlp;
+    for (int vli : vectorDrawOrder(vectorLayers_)) {
+        VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
         if (!vectorLayerShown(vl, camLevel) || vl.geom.labels.empty()) continue;
         const float offX = static_cast<float>(vl.geom.originWx - cwx);
         const float offY = static_cast<float>(vl.geom.originWy - cwy);
@@ -2830,6 +2844,116 @@ void Renderer::drawVectorLabels(double cwx, double cwy, double hw, const Matrix4
     if (depthBefore) glEnable(GL_DEPTH_TEST); // 复位进入本 pass 前的深度态，不外泄
 }
 
+// KML IconStyle 显示基准：ArcGIS 导出 scale 语义 = 32px 基准 × scale（8×8 PNG × 0.25 → 8px，即位图原生尺寸）
+constexpr float kKmlIconBasePx = 32.0f;
+
+void Renderer::ensureIconAtlas(VectorLayer &vl) {
+    if (!vl.iconAtlasEntries.empty()) return;
+    const bool host = !vl.iconRgba.empty() && vl.iconW > 0 && vl.iconH > 0;
+    const size_t n = (host ? 1u : 0u) + vl.geom.icons.size();
+    if (n == 0) return;
+    struct Cell { int w; int h; const uint8_t *src; };
+    std::vector<Cell> cells;
+    cells.reserve(n);
+    if (host) cells.push_back({vl.iconW, vl.iconH, vl.iconRgba.data()});
+    for (const auto &ic : vl.geom.icons) cells.push_back({ic.w, ic.h, ic.rgba.data()});
+    // 水平货架排布（超宽换行）；每格 w+2 × h+2，1px 边缘复制 padding 防 LINEAR 串色
+    const int maxRowW = 1024;
+    int x = 0, y = 0, rowH = 0, totalW = 0;
+    std::vector<std::pair<int, int>> pos;
+    pos.reserve(n);
+    for (const auto &c : cells) {
+        const int cw = c.w + 2, ch = c.h + 2;
+        if (x + cw > maxRowW && x > 0) { x = 0; y += rowH; rowH = 0; }
+        pos.emplace_back(x, y);
+        x += cw;
+        if (ch > rowH) rowH = ch;
+        if (x > totalW) totalW = x;
+    }
+    const int totalH = y + rowH;
+    vl.iconAtlasW = totalW;
+    vl.iconAtlasH = totalH;
+    vl.iconAtlasRgba.assign(static_cast<size_t>(totalW) * totalH * 4, 0);
+    vl.iconAtlasEntries.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const Cell &c = cells[i];
+        const int px = pos[i].first, py = pos[i].second;
+        for (int dy = 0; dy < c.h + 2; ++dy) {
+            int sy = dy - 1;
+            if (sy < 0) sy = 0;
+            if (sy >= c.h) sy = c.h - 1;
+            uint8_t *dst = vl.iconAtlasRgba.data() + (static_cast<size_t>(py + dy) * totalW + px) * 4;
+            const uint8_t *srcRow = c.src + static_cast<size_t>(sy) * c.w * 4;
+            for (int dx = 0; dx < c.w + 2; ++dx) {
+                int sx = dx - 1;
+                if (sx < 0) sx = 0;
+                if (sx >= c.w) sx = c.w - 1;
+                const uint8_t *s = srcRow + sx * 4;
+                uint8_t *d = dst + dx * 4;
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+            }
+        }
+        auto &e = vl.iconAtlasEntries[i];
+        e.w = c.w;
+        e.h = c.h;
+        e.u0 = static_cast<float>(px + 1) / totalW;
+        e.v0 = static_cast<float>(py + 1) / totalH;
+        e.u1 = static_cast<float>(px + 1 + c.w) / totalW;
+        e.v1 = static_cast<float>(py + 1 + c.h) / totalH;
+    }
+}
+
+bool Renderer::iconQuadForPoint(const VectorLayer &vl, size_t ptIdx, float density,
+                                float &left, float &right, float &up, float &down,
+                                float &u0, float &v0, float &u1, float &v1) const {
+    const bool host = !vl.iconRgba.empty();
+    int entry = -1;
+    bool kml = false;
+    float scale = 1.0f, hx = 0.5f, hy = 0.5f;
+    int hu = 0;
+    if (ptIdx < vl.geom.pointIcons.size()) {
+        const PointIcon &pi = vl.geom.pointIcons[ptIdx];
+        if (pi.index >= 0) {
+            entry = (host ? 1 : 0) + pi.index;
+            kml = true;
+            scale = pi.scale;
+            hx = pi.hotX;
+            hy = pi.hotY;
+            hu = pi.hotUnits;
+        } else if (host) {
+            entry = 0;
+        }
+    } else if (host) {
+        entry = 0;
+    }
+    if (entry < 0 || entry >= static_cast<int>(vl.iconAtlasEntries.size())) return false;
+    const auto &e = vl.iconAtlasEntries[entry];
+    float W, H;
+    if (kml) {
+        W = kKmlIconBasePx * scale * density;
+        H = e.w > 0 ? W * static_cast<float>(e.h) / e.w : W;
+        if (hu == 1) { // hotSpot pixels → fraction（按图标原始宽高）
+            hx = e.w > 0 ? hx / e.w : 0.5f;
+            hy = e.h > 0 ? hy / e.h : 0.5f;
+        }
+    } else {
+        W = static_cast<float>(vl.iconW); // 宿主位图像素已含密度、中心锚点（对齐旧行为）
+        H = static_cast<float>(vl.iconH);
+        hx = 0.5f;
+        hy = 0.5f;
+    }
+    if (W <= 0.0f || H <= 0.0f) return false;
+    left = -hx * W;
+    right = (1.0f - hx) * W;
+    up = (1.0f - hy) * H; // KML hotY 自底边起：上方余 (1-fy)H、下方余 fyH
+    down = hy * H;
+    u0 = e.u0;
+    v0 = e.v0;
+    u1 = e.u1;
+    v1 = e.v1;
+    return true;
+}
+
 void Renderer::drawVectorIcons(double cwx, double cwy, double hw, const Matrix4 &ortho) {
     if (vectorLayers_.empty() || viewportWidth_ <= 0) return;
     if (iconProgram_.program() == 0) return;
@@ -2851,27 +2975,32 @@ void Renderer::drawVectorIcons(double cwx, double cwy, double hw, const Matrix4 
 
     // 相机整数级别：级别不足隐藏的层其点要素图标一并隐藏（与其余绘制通路同口径）。
     const int camLevel = nav_.displayLevel();
+    const float density = static_cast<float>(nav_.displayDensity());
 
-    for (const auto &vlp : vectorLayers_) {
-        VectorLayer &vl = *vlp;
+    for (int vli : vectorDrawOrder(vectorLayers_)) {
+        VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
         if (!vectorLayerShown(vl, camLevel) || vl.glReady == false ||
-            vl.geom.pointCoords.empty() || vl.iconRgba.empty()) continue;
-        // 懒建静态图标 VBO（首帧 / 几何重载 / 上下文重建后）：顶点存「中心相对坐标 + 角点属性」，
-        // 不随相机变化，建一次长期复用（原路径逐帧重建全部四边形 + glBufferData，是图标层卡顿主因）
+            vl.geom.pointCoords.empty() || (vl.iconRgba.empty() && vl.geom.icons.empty())) continue;
+        ensureIconAtlas(vl);
+        if (vl.iconAtlasEntries.empty()) continue;
+        // 懒建静态图标 VBO（首帧 / 几何重载 / 上下文重建后）：顶点存「中心相对坐标 + 逐点像素角点偏移
+        //（含 KML IconStyle scale/hotSpot）+ 图集 uv」，不随相机变化，建一次长期复用。
         if (vl.iconVbo == 0) {
             std::vector<float> verts;
             verts.reserve(vl.geom.pointCoords.size() / 2 * 6 * kIconFloatsPerVertex);
-            for (size_t i = 0; i + 1 < vl.geom.pointCoords.size(); i += 2) {
-                // 中心锚点（对齐 参考实现 Placemark imageOffset 默认居中）；v=0 对应图像顶行（世界 y 较小侧），
-                // 与文本/瓦片同口径 → 图标正立。顶点色白（不染色，片元 texture × color = 纯图标）。
-                const float px = vl.geom.pointCoords[i];
-                const float py = vl.geom.pointCoords[i + 1];
-                pushIconVert(verts, px, py, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-                pushIconVert(verts, px, py, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-                pushIconVert(verts, px, py, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-                pushIconVert(verts, px, py, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-                pushIconVert(verts, px, py, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-                pushIconVert(verts, px, py, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+            const size_t ptN = vl.geom.pointCoords.size() / 2;
+            for (size_t pi = 0; pi < ptN; ++pi) {
+                float left, right, up, down, u0, v0, u1, v1;
+                if (!iconQuadForPoint(vl, pi, density, left, right, up, down, u0, v0, u1, v1)) continue;
+                const float px = vl.geom.pointCoords[pi * 2];
+                const float py = vl.geom.pointCoords[pi * 2 + 1];
+                // 2D 世界 y 向南（屏幕下）：图像顶行 v0 配 y=-up；顶点色白（片元 texture × color = 纯图标）
+                pushIconVert(verts, px, py, left, -up, u0, v0, 1.0f, 1.0f, 1.0f, 1.0f);
+                pushIconVert(verts, px, py, right, -up, u1, v0, 1.0f, 1.0f, 1.0f, 1.0f);
+                pushIconVert(verts, px, py, right, down, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f);
+                pushIconVert(verts, px, py, left, -up, u0, v0, 1.0f, 1.0f, 1.0f, 1.0f);
+                pushIconVert(verts, px, py, right, down, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f);
+                pushIconVert(verts, px, py, left, down, u0, v1, 1.0f, 1.0f, 1.0f, 1.0f);
             }
             if (verts.empty()) continue;
             glGenBuffers(1, &vl.iconVbo);
@@ -2880,19 +3009,15 @@ void Renderer::drawVectorIcons(double cwx, double cwy, double hw, const Matrix4 
                          verts.data(), GL_STATIC_DRAW);
             vl.iconVertexCount = static_cast<GLsizei>(verts.size() / kIconFloatsPerVertex);
         }
-        // 懒上传/上下文重建后重传图标纹理（GL 线程；iconRgba 构造后只读，无竞争）
+        // 懒上传/上下文重建后重传图集纹理（GL 线程；图集 CPU 数据建后只读，无竞争）
         if (!vl.iconTex.isValid() &&
-            !vl.iconTex.uploadRGBA(vl.iconRgba.data(), vl.iconW, vl.iconH)) {
+            !vl.iconTex.uploadRGBA(vl.iconAtlasRgba.data(), vl.iconAtlasW, vl.iconAtlasH)) {
             continue;
         }
-        // 图标屏幕固定尺寸：位图像素（已含密度，由宿主解码矢量 drawable 得到）→ 世界半宽/半高
-        const float halfW = vl.iconW * 0.5f * worldPerPx;
-        const float halfH = vl.iconH * 0.5f * worldPerPx;
-        if (halfW <= 0.0f || halfH <= 0.0f) continue;
-        // RTC 偏移在着色器内施加（顶点存相对坐标，免逐帧烘焙）
+        // RTC 偏移在着色器内施加（顶点存相对坐标，免逐帧烘焙）；角点已是像素 → 每帧仅传世界单位/像素
         glUniform2f(ixUOffset_, static_cast<float>(vl.geom.originWx - cwx),
                     static_cast<float>(vl.geom.originWy - cwy));
-        glUniform2f(ixUHalf_, halfW, halfH);
+        glUniform1f(ixUWorldPerPx_, worldPerPx);
         vl.iconTex.bind();
         // 顶点属性指针记录「设置时绑定的 buffer」，逐层切 VBO 须在绑定后重设
         glBindBuffer(GL_ARRAY_BUFFER, vl.iconVbo);
@@ -3078,16 +3203,16 @@ void Renderer::uploadGlobeVecChunks(VectorLayer &vl) {
     // 点圆：每点展开 kMarkerSegments 个三角形（圆心 + 相邻两环点），pos = 点 ECEF − anchor、corner = 单位
     // 方向，屏幕半径/贴地高度每帧 uniform → 顶点纯几何，平移缩放零重建（口径同旧）。
     const size_t ptN = geom.pointCoords.size() / 2;
-    if (vl.iconRgba.empty()) {
-        static const std::vector<std::pair<float, float>> unitCircle = [] {
-            std::vector<std::pair<float, float>> pts;
-            pts.reserve(kMarkerSegments + 1);
-            for (int s = 0; s <= kMarkerSegments; ++s) {
-                const float a = static_cast<float>(2.0 * 3.14159265358979 * s / kMarkerSegments);
-                pts.emplace_back(std::cos(a), std::sin(a));
-            }
-            return pts;
-        }();
+    static const std::vector<std::pair<float, float>> unitCircle = [] {
+        std::vector<std::pair<float, float>> pts;
+        pts.reserve(kMarkerSegments + 1);
+        for (int s = 0; s <= kMarkerSegments; ++s) {
+            const float a = static_cast<float>(2.0 * 3.14159265358979 * s / kMarkerSegments);
+            pts.emplace_back(std::cos(a), std::sin(a));
+        }
+        return pts;
+    }();
+    if (vl.iconRgba.empty() && geom.icons.empty()) {
         const float pr = vl.style.pointR, pg = vl.style.pointG, pb = vl.style.pointB, pa = vl.style.pointA;
         while (vl.globeUploadPoint < ptN) {
             const size_t ptFirst = vl.globeUploadPoint;
@@ -3115,8 +3240,15 @@ void Renderer::uploadGlobeVecChunks(VectorLayer &vl) {
             if (std::chrono::steady_clock::now() >= deadline) break;
         }
     } else {
-        // 图标 billboard [pos3, corner2, uv2, color4]：每点 2 三角形 6 顶点（角点∈[-1,1]，uv v=0 配
-        // corner.y=+1 保正立），仅 iconRgba 非空层进入（与点圆互斥，分流口径同旧版）。
+        // 图标 billboard [pos3, corner2(像素偏移), uv2, color4, mode1]：每点 2 三角形 6 顶点，角点尺寸/锚点
+        // 逐点烘焙（KML IconStyle scale/hotSpot；宿主图标=位图像素居中），uv 取图集内矩形。
+        // 无可用图标的点（KML 混合样式未命中且无宿主图标）→ 点圆兜底入 globePointChunks（Pass 4 绘制）。
+        ensureIconAtlas(vl);
+        const float iconDensity = static_cast<float>(nav_.displayDensity());
+        const float pr = vl.style.pointR, pg = vl.style.pointG, pb = vl.style.pointB, pa = vl.style.pointA;
+        std::vector<float> fallbackVerts;
+        double fbBB[6];
+        globeAabbInit(fbBB);
         while (vl.globeUploadPoint < ptN) {
             const size_t ptFirst = vl.globeUploadPoint;
             const size_t ptEnd = std::min(ptFirst + kGlobeChunkPoints, ptN);
@@ -3129,20 +3261,33 @@ void Renderer::uploadGlobeVecChunks(VectorLayer &vl) {
                 const float md = useElev ? geom.pointMode[i] : 0.0f;
                 const Vec3 p = worldXYToCartesian(ox + static_cast<double>(geom.pointCoords[2 * i]),
                                                   oy + static_cast<double>(geom.pointCoords[2 * i + 1]), alt);
-                globeAabbExtend(bb, p);
                 const Vec3 c{p.x - anchor.x, p.y - anchor.y, p.z - anchor.z};
-                pushGlobeIconVert(verts, c, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, md); // 左上
-                pushGlobeIconVert(verts, c, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, md);  // 右上
-                pushGlobeIconVert(verts, c, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, md); // 右下
-                pushGlobeIconVert(verts, c, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, md); // 左上
-                pushGlobeIconVert(verts, c, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, md); // 右下
-                pushGlobeIconVert(verts, c, -1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, md); // 左下
+                float left, right, up, down, u0, v0, u1, v1;
+                if (!iconQuadForPoint(vl, i, iconDensity, left, right, up, down, u0, v0, u1, v1)) {
+                    globeAabbExtend(fbBB, p);
+                    for (int s = 0; s < kMarkerSegments; ++s) {
+                        pushGlobePointVert(fallbackVerts, c, 0.0f, 0.0f, pr, pg, pb, pa, md);
+                        pushGlobePointVert(fallbackVerts, c, unitCircle[s].first, unitCircle[s].second, pr, pg, pb, pa, md);
+                        pushGlobePointVert(fallbackVerts, c, unitCircle[s + 1].first, unitCircle[s + 1].second, pr, pg, pb, pa, md);
+                    }
+                    continue;
+                }
+                globeAabbExtend(bb, p);
+                // NDC y 向上：图像顶行 v0 配 corner.y=+up（正立）
+                pushGlobeIconVert(verts, c, left, up, u0, v0, 1.0f, 1.0f, 1.0f, 1.0f, md);    // 左上
+                pushGlobeIconVert(verts, c, right, up, u1, v0, 1.0f, 1.0f, 1.0f, 1.0f, md);  // 右上
+                pushGlobeIconVert(verts, c, right, -down, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f, md); // 右下
+                pushGlobeIconVert(verts, c, left, up, u0, v0, 1.0f, 1.0f, 1.0f, 1.0f, md);    // 左上
+                pushGlobeIconVert(verts, c, right, -down, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f, md); // 右下
+                pushGlobeIconVert(verts, c, left, -down, u0, v1, 1.0f, 1.0f, 1.0f, 1.0f, md); // 左下
             }
             vl.globeUploadPoint = ptEnd;
-            if (vl.globeIconChunks.size() < kGlobeMaxChunks)
+            if (!verts.empty() && vl.globeIconChunks.size() < kGlobeMaxChunks)
                 vl.globeIconChunks.push_back(uploadGlobeChunk(verts, bb, kGlobeIconFloatsPerVertex));
             if (std::chrono::steady_clock::now() >= deadline) break;
         }
+        if (!fallbackVerts.empty() && vl.globePointChunks.size() < kGlobeMaxChunks)
+            vl.globePointChunks.push_back(uploadGlobeChunk(fallbackVerts, fbBB, kGlobePointFloatsPerVertex));
     }
 
     // ---- 路 C：extrude 侧墙流式（独立游标 globeUploadExtrude，按 geom.extrudeVerts float 数推进）----
@@ -3209,8 +3354,8 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
     const float vecAlt = static_cast<float>(rawVecAlt);
 
     // Pass 1：逐可见矢量层 drainReady → P2.e 分帧流式上传（未完每帧推进一个预算片并续画一帧）
-    for (auto &vlp : vectorLayers_) {
-        VectorLayer &vl = *vlp;
+    for (int vli : vectorDrawOrder(vectorLayers_)) {
+        VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
         if (vl.dead) continue; // 墓碑层交给 2D drawVectorLayers 回收（同一条 resetVectorUpload）
         if (vl.loader) {
             VectorGeometry g;
@@ -3260,8 +3405,8 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
         glEnableVertexAttribArray(gfAPos_);
         glEnableVertexAttribArray(gfAColor_);
         glEnableVertexAttribArray(gfAMode_);
-        for (auto &vlp : vectorLayers_) {
-            VectorLayer &vl = *vlp;
+        for (int vli : vectorDrawOrder(vectorLayers_)) {
+            VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
             if (!vectorLayerShown(vl, camLevel) || vl.globeFillChunks.empty()) continue;
             glUniform3f(gfUOffset_, static_cast<float>(vl.globeAnchor.x - cam.eye.x),
                         static_cast<float>(vl.globeAnchor.y - cam.eye.y),
@@ -3301,8 +3446,8 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
         glEnableVertexAttribArray(gfAPos_);
         glEnableVertexAttribArray(gfAColor_);
         glEnableVertexAttribArray(gfAMode_);
-        for (auto &vlp : vectorLayers_) {
-            VectorLayer &vl = *vlp;
+        for (int vli : vectorDrawOrder(vectorLayers_)) {
+            VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
             if (!vectorLayerShown(vl, camLevel) || vl.globeExtrudeChunks.empty()) continue;
             glUniform3f(gfUOffset_, static_cast<float>(vl.globeAnchor.x - cam.eye.x),
                         static_cast<float>(vl.globeAnchor.y - cam.eye.y),
@@ -3366,8 +3511,8 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, ch.vertexCount);
             }
         };
-        for (auto &vlp : vectorLayers_) {
-            VectorLayer &vl = *vlp;
+        for (int vli : vectorDrawOrder(vectorLayers_)) {
+            VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
             if (!vectorLayerShown(vl, camLevel)) continue;
             // 描边/线宽与 2D 同口径：style.outlineWidth/lineWidth 直接当像素宽度处理（无 density），
             // 取一半得像素半宽，shader 里乘 side 与 miter 后除视口得 NDC 偏移。
@@ -3405,11 +3550,10 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
         glEnableVertexAttribArray(gpACorner_);
         glEnableVertexAttribArray(gpAColor_);
         glEnableVertexAttribArray(gpAMode_);
-        for (auto &vlp : vectorLayers_) {
-            VectorLayer &vl = *vlp;
+        for (int vli : vectorDrawOrder(vectorLayers_)) {
+            VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
             if (!vectorLayerShown(vl, camLevel)) continue;
-            if (!vl.iconRgba.empty()) continue; // 有图标层交给图标 billboard，此处不画圆
-            if (vl.globePointChunks.empty()) continue;
+            if (vl.globePointChunks.empty()) continue; // 无点圆 chunk（纯图标层或无点）跳过；混合层兜底圆亦存于此
             const float radiusPx = static_cast<float>(vl.style.pointRadiusDp) * density;
             if (radiusPx <= 0.0f) continue;
             glUniform2f(gpUHalfPx_, radiusPx, radiusPx);
@@ -3442,8 +3586,8 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
     }
 
     // Pass 5：点要素图标（屏幕固定像素尺寸 billboard，GL_TRIANGLES）。同处 depthMask=FALSE（彼此画家序、
-    // 不写深度），GL_DEPTH_TEST 仍开→背半球图标被地球瓦片剔除。逐层懒上传图标纹理 + 逐 chunk 绘制。
-    // 像素半尺寸 = iconW×0.5（位图像素已含密度，与 2D drawVectorIcons 同口径，无额外 density）。
+    // 不写深度），GL_DEPTH_TEST 仍开→背半球图标被地球瓦片剔除。逐层懒上传图集纹理 + 逐 chunk 绘制。
+    // 角点偏移已在上传期逐点烘焙为像素（KML IconStyle scale/hotSpot；宿主图标=位图像素），此处无尺寸 uniform。
     if (globeIconProgram_.program() != 0) {
         globeIconProgram_.use();
         glUniformMatrix4fv(giUMvp_, 1, GL_FALSE, viewProjRtc.data());
@@ -3456,18 +3600,15 @@ bool Renderer::renderGlobeVectors3D(const Navigator::Camera3D &cam, const Matrix
         glEnableVertexAttribArray(giATexCoord_);
         glEnableVertexAttribArray(giAColor_);
         glEnableVertexAttribArray(giaMode_);
-        for (auto &vlp : vectorLayers_) {
-            VectorLayer &vl = *vlp;
+        for (int vli : vectorDrawOrder(vectorLayers_)) {
+            VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
             if (!vectorLayerShown(vl, camLevel)) continue;
-            if (vl.iconRgba.empty() || vl.globeIconChunks.empty()) continue;
-            // 懒上传/上下文重建后重传图标纹理（与 2D 同口径；iconRgba 构造后只读、无竞争）
+            if (vl.globeIconChunks.empty()) continue;
+            ensureIconAtlas(vl);
+            // 懒上传/上下文重建后重传图集纹理（与 2D 同口径；图集 CPU 数据建后只读、无竞争）
             if (!vl.iconTex.isValid() &&
-                !vl.iconTex.uploadRGBA(vl.iconRgba.data(), vl.iconW, vl.iconH))
+                !vl.iconTex.uploadRGBA(vl.iconAtlasRgba.data(), vl.iconAtlasW, vl.iconAtlasH))
                 continue;
-            const float halfWpx = static_cast<float>(vl.iconW) * 0.5f;
-            const float halfHpx = static_cast<float>(vl.iconH) * 0.5f;
-            if (halfWpx <= 0.0f || halfHpx <= 0.0f) continue;
-            glUniform2f(giUHalfPx_, halfWpx, halfHpx);
             glUniform3f(giUOffset_, static_cast<float>(vl.globeAnchor.x - cam.eye.x),
                         static_cast<float>(vl.globeAnchor.y - cam.eye.y),
                         static_cast<float>(vl.globeAnchor.z - cam.eye.z));
@@ -3757,8 +3898,8 @@ void Renderer::drawVectorLabels3D(const Navigator::Camera3D &cam, const Matrix4 
         {0.7071f, 0.7071f}, {-0.7071f, 0.7071f}, {0.7071f, -0.7071f}, {-0.7071f, -0.7071f},
     };
 
-    for (const auto &vlp : vectorLayers_) {
-        VectorLayer &vl = *vlp;
+    for (int vli : vectorDrawOrder(vectorLayers_)) {
+        VectorLayer &vl = *vectorLayers_[static_cast<size_t>(vli)];
         if (!vectorLayerShown(vl, camLevel) || vl.geom.labels.empty()) continue;
         const double ox = vl.geom.originWx;
         const double oy = vl.geom.originWy;

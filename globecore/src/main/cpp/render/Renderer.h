@@ -186,6 +186,15 @@ private:
     /// 相机/缩放无关，2D/3D 标注通路共享。排版未完成（有码点未取到字形）或空文本 totalAdv<=0 返回 nullptr。
     const VectorLayer::LabelLayout *ensureLabelLayout(VectorLayer &vl, size_t idx);
 
+    /// 懒建图标图集 CPU 数据（宿主图标 entry0 + geom.icons，1px 边缘复制 padding）；幂等，仅 GL 线程。
+    void ensureIconAtlas(VectorLayer &vl);
+
+    /// 逐点图标四边形参数（像素单位，锚点按 hotSpot）：left/right/up/down 为相对锚点的四边偏移，
+    /// uv 为图集内矩形。该点无可用图标（无宿主图标且未命中 KML 图标）返回 false → 调用方画点圆兜底。
+    bool iconQuadForPoint(const VectorLayer &vl, size_t ptIdx, float density,
+                          float &left, float &right, float &up, float &down,
+                          float &u0, float &v0, float &u1, float &v1) const;
+
     /// 3D 矢量标注（P2.d）：逐标注锚点 worldXYToCartesian→ECEF，CPU 地平线剔除（背面半球字不穿地球），
     /// projectEcef3D 投影到屏幕像素，在屏幕像素空间用 screenOrtho 喂现有 textProgram_（8 向描边）。
     /// 与 marker 同为纯屏幕叠加→内部关/复开深度测试。字号屏幕恒定（与 2D 同口径）。
@@ -349,7 +358,7 @@ private:
     GLint ixUMvp_ = -1;
     GLint ixUTexture_ = -1;
     GLint ixUOffset_ = -1; // RTC 偏移：图标中心为相对图层原点坐标；定位标记已烘焙相机相对，传 (0,0)
-    GLint ixUHalf_ = -1;   // 图标世界半宽/半高（像素半尺寸 × 世界单位/像素，每帧传 → 屏幕恒定尺寸）
+    GLint ixUWorldPerPx_ = -1; // 世界单位/像素（角点属性已烘焙像素尺寸，每帧传 → 屏幕恒定尺寸）
 
     // 3D 瓦片纹理通路：顶点 [x,y,z,u,v(,r,g,b,a)]（与占位通路共用交错缓冲， stride=9 floats），
     // uUvOffset/uUvScale 同 2D 做祖先子矩形映射；uMvp 传 viewProjRtc（顶点已相对眼点）。
@@ -434,7 +443,6 @@ private:
     GLint giUOffset_ = -1;
     GLint giUAnchor_ = -1;
     GLint giUVecAlt_ = -1;
-    GLint giUHalfPx_ = -1;
     GLint giUViewportPx_ = -1;
     GLint giUTexture_ = -1;
 

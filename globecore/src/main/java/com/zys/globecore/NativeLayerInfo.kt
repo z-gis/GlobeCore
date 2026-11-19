@@ -18,14 +18,23 @@ object NativeLayerInfo {
         }
     }
 
-    /** 图层四至 [minLon, minLat, maxLon, maxLat]（矢量优先，栅格兜底，非 WGS84 自动重投影）；失败返回 null */
-    external fun getLayerExtent(path: String): DoubleArray?
+    /** 图层四至 [minLon, minLat, maxLon, maxLat]（矢量优先，栅格兜底，自动转 WGS84）；失败返回 null */
+    external fun getLayerExtent(path: String, layerName: String = ""): DoubleArray?
 
     /** 图层坐标系描述文本（EPSG/PROJ 文本）；无法解析返回 null */
-    external fun getLayerSrs(path: String): String?
+    external fun getLayerSrs(path: String, layerName: String = ""): String?
 
-    /** 矢量数据字段名清单（供 SQL 查询字段列表）；打开失败返回 null */
-    external fun getVectorFieldNames(path: String): Array<String>?
+    /** 矢量数据子图层名清单（供 FileGDB 图层选择）；打开失败返回 null */
+    external fun getVectorLayerNames(path: String): Array<String>?
+
+    /** 指定矢量图层的字段名清单（供 SQL 查询与标注字段列表）；打开失败返回 null */
+    external fun getVectorFieldNames(path: String, layerName: String = ""): Array<String>?
+
+    /** 图层几何类型：0 点 / 1 线 / 2 面 / -1 未知（打开失败或混合几何）；空层名取首图层（KML 为跨子层并集采样） */
+    external fun getLayerGeomType(path: String, layerName: String = ""): Int
+
+    /** 图层几何构成掩码：bit0 点 / bit1 线 / bit2 面（可组合，KML 混合层=7）；打开失败/空层 0 */
+    external fun getLayerGeomMask(path: String, layerName: String = ""): Int
 
     /** GDAL 版本字符串（如 "GDAL 3.9"），供关于页显示 */
     external fun getGdalVersion(): String?

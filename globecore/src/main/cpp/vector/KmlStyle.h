@@ -1,6 +1,7 @@
 #ifndef GLOBECORE_VECTOR_KMLSTYLE_H
 #define GLOBECORE_VECTOR_KMLSTYLE_H
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -8,8 +9,9 @@
 namespace globecore {
 
 /**
- * 单个 KML <Style> 解析出的颜色（[0,1] RGBA）。仅取 PolyStyle（填充）与 LineStyle（线 / 面描边）的 <color>。
- * hasFill/hasLine 标记该样式是否定义了该通道；未定义的通道由调用方沿用整层默认。
+ * 单个 KML <Style> 解析出的颜色（[0,1] RGBA）。取 PolyStyle（填充）与 LineStyle（线 / 面描边）的 <color>，
+ * 以及 LabelStyle 的 <color>/<scale>（标注原设置：scale=0 → 显式隐藏该样式要素的标注）。
+ * hasFill/hasLine/hasLabel 标记该样式是否定义了该通道；未定义的通道由调用方沿用整层默认。
  * 线宽不支持逐要素（渲染期按整层 uniform 施加于 miter 带），故此处不含宽度。
  */
 struct KmlStyleColors {
@@ -17,6 +19,27 @@ struct KmlStyleColors {
     float fill[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     bool hasLine = false;
     float line[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    // LabelStyle 原设置：labelColor 缺省白（KML 默认）、labelScale 缺省 1；labelHidden=scale 为 0
+    bool hasLabel = false;
+    bool labelHidden = false;
+    float labelColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float labelScale = 1.0f;
+    // IconStyle 原设置：href（相对 KML 所在目录；http 引用不解码）、scale 缺省 1；
+    // hotSpot 缺省居中（fraction 0.5/0.5）；hotUnits 0=fraction 1=pixels（pixels 按图标原始宽高换算）
+    bool hasIcon = false;
+    std::string iconHref;
+    float iconScale = 1.0f;
+    float hotX = 0.5f;
+    float hotY = 0.5f;
+    int hotUnits = 0;
+};
+
+/// 解码后的 KML 图标位图（RGBA8，行主序）；href 为去重键。
+struct KmlIconBitmap {
+    std::string href;
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> rgba;
 };
 
 /**
@@ -54,8 +77,11 @@ struct KmlStyleIndex {
  * 不启用兜底（避免无 styleUrl 的要素被错配颜色）。签名缺失或该位空色 → 回退整层默认，绝不产生错色。
  * 读文件走 GDAL VSI（.kml 直读、.kmz 经 /vsizip 取包内首个 .kml）。解析失败 / 非 KML / 打不开 → 返回空表，
  * 调用方据此整层沿用默认色（零副作用）。
+ *
+ * icons 非空时：把样式引用的本地图标（IconStyle/href，相对 KML 目录 / kmz 包内）经 zlib PNG 解码
+ * 去重输出（GDAL 静态库无 PNG 驱动）；解码失败的 href 不入表，调用方回退宿主默认图标。
  */
-KmlStyleIndex parseKmlStyleMap(const std::string &path);
+KmlStyleIndex parseKmlStyleMap(const std::string &path, std::vector<KmlIconBitmap> *icons = nullptr);
 
 } // namespace globecore
 
